@@ -55,6 +55,7 @@ public class SocketServerConnectionFactory implements ServerConnectionFactory, S
     private static volatile SocketServerConnectionFactory INSTANCE;
 
     private ObjectChannelFactory channelFactory;
+    private Properties defaultProperties = new Properties();
 
     private final DefaultHostnameResolver resolver = new DefaultHostnameResolver();
 
@@ -84,8 +85,9 @@ public class SocketServerConnectionFactory implements ServerConnectionFactory, S
                         // nothing to do here
                     }
                 }
-                newProps.putAll(props);
                 props = newProps;
+            } else {
+                props = new Properties();
             }
             INSTANCE.initialize(props);
         }
@@ -94,7 +96,24 @@ public class SocketServerConnectionFactory implements ServerConnectionFactory, S
 
     public void initialize(Properties info) {
         PropertiesUtils.setBeanProperties(this, info, "com.kubling.sockets", true);
-        this.channelFactory = new OioObjectChannelFactory(info);
+        Properties defaults = new Properties();
+        for (String name : info.stringPropertyNames()) {
+            defaults.setProperty(name, info.getProperty(name));
+        }
+        this.defaultProperties = defaults;
+        this.channelFactory = new OioObjectChannelFactory(defaults);
+    }
+
+    SocketServerInstanceFactory createServerInstanceFactory(Properties connectionProperties) {
+        Properties settings = new Properties();
+        settings.putAll(defaultProperties);
+        for (String name : connectionProperties.stringPropertyNames()) {
+            settings.setProperty(name, connectionProperties.getProperty(name));
+        }
+        SocketServerConnectionFactory scoped = new SocketServerConnectionFactory();
+        scoped.setSynchronousTtl(getSynchronousTtl());
+        scoped.initialize(settings);
+        return scoped;
     }
 
     @Override
@@ -122,7 +141,8 @@ public class SocketServerConnectionFactory implements ServerConnectionFactory, S
 
         discovery.init(url, connectionProperties);
 
-        return new SocketServerConnection(this, url.isUsingSSL(), discovery, connectionProperties);
+        return new SocketServerConnection(createServerInstanceFactory(connectionProperties),
+                url.isUsingSSL(), discovery, connectionProperties);
     }
 
     public long getSynchronousTtl() {

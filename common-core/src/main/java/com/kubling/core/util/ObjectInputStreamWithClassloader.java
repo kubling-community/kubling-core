@@ -135,6 +135,7 @@ public final class ObjectInputStreamWithClassloader extends
         registerSafeClass(com.kubling.core.types.AbstractGeospatialType.class);
 
         safeClasses.add("com.kubling.client.util.ExceptionHolder");
+        registerSafeClass(AuthorizationDeniedException.class);
         registerSafeClass(ExecutionDiagnosticException.class);
         registerSafeClass(KublingRuntimeException.class);
         registerSafeClass(KublingComponentException.class);

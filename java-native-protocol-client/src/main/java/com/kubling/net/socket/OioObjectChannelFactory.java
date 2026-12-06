@@ -178,8 +178,11 @@ public final class OioObjectChannelFactory implements ObjectChannelFactory {
     private int maxObjectSize = DEFAULT_MAX_OBJECT_SIZE;
 
     public OioObjectChannelFactory(Properties props) {
-        this.props = props;
-        PropertiesUtils.setBeanProperties(this, props, "com.kubling.sockets", true);
+        this.props = new Properties();
+        for (String name : props.stringPropertyNames()) {
+            this.props.setProperty(name, props.getProperty(name));
+        }
+        PropertiesUtils.setBeanProperties(this, this.props, "com.kubling.sockets", true);
     }
 
     @Override
@@ -188,7 +191,7 @@ public final class OioObjectChannelFactory implements ObjectChannelFactory {
         if (info.isSsl()) {
             if (this.sslSocketFactory == null) {
                 try {
-                    sslSocketFactory = SocketUtil.getSSLSocketFactory(props);
+                    sslSocketFactory = SocketUtil.getClientSSLSocketFactory(props);
                 } catch (GeneralSecurityException e) {
                     throw new CommunicationException(JDBCPlugin.Event.KBL20027, e, e.getMessage());
                 }

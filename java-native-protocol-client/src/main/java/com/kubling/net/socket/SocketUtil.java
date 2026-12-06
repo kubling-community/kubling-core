@@ -60,6 +60,7 @@ public class SocketUtil {
     static final String KEY_PASSWORD = "com.kubling.ssl.keyPassword";
     static final String TRUST_ALL = "com.kubling.ssl.trustAll";
     static final String CHECK_EXPIRED = "com.kubling.ssl.checkExpired";
+    public static final String PROVIDER = "com.kubling.ssl.provider";
 
     public static final String DEFAULT_KEYSTORE_TYPE = "JKS";
 
@@ -106,6 +107,25 @@ public class SocketUtil {
 
     public static SSLSocketFactory getSSLSocketFactory(Properties props)
             throws IOException, GeneralSecurityException {
+        return getSSLSocketFactory(props, null);
+    }
+
+    static SSLSocketFactory getClientSSLSocketFactory(Properties props)
+            throws IOException, GeneralSecurityException {
+        Provider provider = JdbcTlsProvider.select(props.getProperty(PROVIDER));
+        try {
+            return getSSLSocketFactory(props, provider);
+        } catch (GeneralSecurityException | RuntimeException | LinkageError e) {
+            if (provider == null) {
+                throw e;
+            }
+            throw new GeneralSecurityException(
+                    JDBCPlugin.Util.getString("SocketUtil.bcjsse_initialization_failed", e.getMessage()), e);
+        }
+    }
+
+    private static SSLSocketFactory getSSLSocketFactory(Properties props, Provider provider)
+            throws IOException, GeneralSecurityException {
 
         String keystore = props.getProperty(KEYSTORE_FILENAME);
         String keystorePassword = props.getProperty(KEYSTORE_PASSWORD);
@@ -139,9 +159,10 @@ public class SocketUtil {
                     keyAlias,
                     keyPassword,
                     trustAll,
-                    checkExpired);
+                    checkExpired,
+                    provider);
         } else {
-            result = SSLContext.getDefault();
+            result = provider == null ? SSLContext.getDefault() : SSLContext.getInstance("Default", provider);
         }
         //TODO: could allow a custom SSLSocketFactory to be plugged in like the pg jdbc driver
         return new SSLSocketFactory(result, anon);
@@ -187,6 +208,23 @@ public class SocketUtil {
             String keyPassword,
             boolean trustAll,
             boolean checkExpired) throws IOException, GeneralSecurityException {
+        return getSSLContext(keystore, password, truststore, truststorePassword, algorithm, keystoreType,
+                protocol, keyAlias, keyPassword, trustAll, checkExpired, null);
+    }
+
+    private static SSLContext getSSLContext(
+            String keystore,
+            String password,
+            String truststore,
+            String truststorePassword,
+            String algorithm,
+            String keystoreType,
+            String protocol,
+            String keyAlias,
+            String keyPassword,
+            boolean trustAll,
+            boolean checkExpired,
+            Provider provider) throws IOException, GeneralSecurityException {
 
         KeyManager[] keyManagers = getKeyManagers(keystore, password, algorithm, keystoreType, keyAlias, keyPassword);
         // Configure the Trust Store Manager
@@ -198,7 +236,8 @@ public class SocketUtil {
         }
 
         // Configure the SSL
-        SSLContext sslc = SSLContext.getInstance(protocol);
+        SSLContext sslc = provider == null
+                ? SSLContext.getInstance(protocol) : SSLContext.getInstance(protocol, provider);
         sslc.init(keyManagers, trustManagers, null);
         return sslc;
     }

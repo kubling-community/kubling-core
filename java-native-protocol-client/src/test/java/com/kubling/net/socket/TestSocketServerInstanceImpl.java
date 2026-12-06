@@ -26,11 +26,27 @@ import com.kubling.client.DQP;
 import com.kubling.client.RequestMessage;
 import com.kubling.client.ResultsMessage;
 import com.kubling.client.security.ILogon;
+import com.kubling.client.security.KublingSecurityException;
+import com.kubling.client.security.LogonException;
+import com.kubling.client.util.ExceptionHolder;
+import com.kubling.client.util.ExceptionUtil;
 import com.kubling.client.util.ResultsFuture;
+import com.kubling.core.KublingComponentException;
+import com.kubling.core.util.AccessibleBufferedInputStream;
+import com.kubling.jdbc.KublingSQLException;
 import com.kubling.net.CommunicationException;
+import com.kubling.net.ConnectionException;
 import com.kubling.net.HostInfo;
+import com.kubling.net.KublingURL;
+import com.kubling.netty.handler.codec.serialization.ObjectDecoderInputStream;
+import com.kubling.netty.handler.codec.serialization.ObjectEncoderOutputStream;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
+import javax.security.auth.login.LoginException;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.SocketAddress;
@@ -54,6 +70,89 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 @SuppressWarnings("nls")
 public class TestSocketServerInstanceImpl {
+
+    private static final class ExceptionResponseChannel extends FakeObjectChannel {
+        private final Throwable exception;
+        private final boolean exceptionInKey;
+
+        private ExceptionResponseChannel(Throwable exception, boolean exceptionInKey) {
+            super(List.of(new Handshake()));
+            this.exception = exception;
+            this.exceptionInKey = exceptionInKey;
+        }
+
+        @Override
+        public Object read() throws IOException {
+            if (readCount == 0) {
+                return super.read();
+            }
+            Message request = (Message) msgs.getLast();
+            Message response = new Message();
+            if (exceptionInKey) {
+                response.setMessageKey(new ExceptionHolder(exception));
+                response.setContents(request.getMessageKey());
+            } else {
+                response.setMessageKey(request.getMessageKey());
+                response.setContents(new ExceptionHolder(exception));
+            }
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (ObjectEncoderOutputStream out = new ObjectEncoderOutputStream(new DataOutputStream(bytes), 512)) {
+                out.writeObject(response);
+            }
+            try (ObjectDecoderInputStream in = new ObjectDecoderInputStream(
+                    new AccessibleBufferedInputStream(new ByteArrayInputStream(bytes.toByteArray()), 8192),
+                    getClass().getClassLoader(), 1024 * 1024)) {
+                return in.readObject();
+            } catch (ClassNotFoundException e) {
+                throw new IOException(e);
+            }
+        }
+    }
+
+    @Test
+    public void testRejectedLogonRetainsAuthorizationStateAfterTransport() throws Exception {
+        for (boolean exceptionInKey : new boolean[]{true, false}) {
+            LogonException rejection = new LogonException(new LoginException("arbitrary diagnostic"));
+            rejection.setCode("AUTH_TEST");
+            Throwable failure = connectWithTransportedFailure(rejection, exceptionInKey);
+
+            assertInstanceOf(ConnectionException.class, failure);
+            LogonException copy = assertInstanceOf(LogonException.class, failure.getCause());
+            assertInstanceOf(LoginException.class, copy.getCause());
+            assertEquals("AUTH_TEST", copy.getCode());
+            assertEquals("28000", KublingSQLException.create(failure).getSQLState());
+        }
+    }
+
+    @Test
+    public void testTransportedLogonFailuresKeepTheirClassification() throws Exception {
+        Throwable component = connectWithTransportedFailure(new KublingComponentException("unavailable"), true);
+        assertInstanceOf(KublingComponentException.class, component.getCause());
+        assertEquals("08S01", KublingSQLException.create(component).getSQLState());
+
+        Throwable transport = connectWithTransportedFailure(new CommunicationException("unavailable"), true);
+        assertEquals("08S01", KublingSQLException.create(transport).getSQLState());
+
+        Throwable security = connectWithTransportedFailure(new KublingSecurityException("access denied"), true);
+        assertInstanceOf(KublingSecurityException.class,
+                ExceptionUtil.getExceptionOfType(security, KublingSecurityException.class));
+        assertEquals("50000", KublingSQLException.create(security).getSQLState());
+    }
+
+    private Throwable connectWithTransportedFailure(Throwable exception, boolean exceptionInKey) throws Exception {
+        ExceptionResponseChannel channel = new ExceptionResponseChannel(exception, exceptionInKey);
+        SocketServerInstanceImpl instance = createInstance(channel);
+        SocketServerInstanceFactory factory = Mockito.mock(SocketServerInstanceFactory.class);
+        Mockito.when(factory.getServerInstance(Mockito.any())).thenReturn(instance);
+        UrlServerDiscovery discovery = new UrlServerDiscovery(new KublingURL("mm://127.0.0.1:31000"));
+        try {
+            return assertThrows(Exception.class,
+                    () -> new SocketServerConnection(factory, false, discovery, new Properties()));
+        } finally {
+            instance.shutdown();
+            assertFalse(channel.isOpen());
+        }
+    }
 
     private static class FakeObjectChannel implements ObjectChannel, ObjectChannelFactory {
         List<Object> msgs = new ArrayList<>();

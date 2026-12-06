@@ -44,6 +44,7 @@ import java.net.URL;
 import java.nio.charset.Charset;
 import java.sql.*;
 import java.sql.Date;
+import java.time.LocalDateTime;
 import java.util.*;
 import java.util.regex.Matcher;
 
@@ -525,6 +526,10 @@ public class PreparedStatementImpl extends StatementImpl implements KublingPrepa
                                 String typeName) throws SQLException {
         ParameterType parameterType = resolveParameterType(targetJdbcType, typeName);
 
+        if (targetJdbcType == Types.TIMESTAMP && value instanceof LocalDateTime localDateTime) {
+            value = Timestamp.valueOf(localDateTime);
+        }
+
         // get the java class name for the given JDBC type
         String conversionTypeName = JDBCSQLTypeInfo.getTypeName(targetJdbcType);
         int typeCode = DataTypeManager.getTypeCode(
@@ -593,6 +598,9 @@ public class PreparedStatementImpl extends StatementImpl implements KublingPrepa
     }
 
     void setObject(Object parameterIndex, Object value) throws SQLException {
+        if (value instanceof LocalDateTime localDateTime) {
+            value = Timestamp.valueOf(localDateTime);
+        }
         setParameterValue(parameterIndex, value, null);
     }
 

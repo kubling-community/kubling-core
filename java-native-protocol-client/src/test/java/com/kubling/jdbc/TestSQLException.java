@@ -23,7 +23,11 @@
 package com.kubling.jdbc;
 
 import com.kubling.client.ProcedureErrorInstructionException;
+import com.kubling.client.security.InvalidSessionException;
+import com.kubling.client.security.KublingSecurityException;
+import com.kubling.client.security.LogonException;
 import com.kubling.core.BundleUtil;
+import com.kubling.core.KublingComponentException;
 import com.kubling.core.KublingException;
 import com.kubling.core.KublingProcessingException;
 import com.kubling.core.KublingRuntimeException;
@@ -31,6 +35,7 @@ import com.kubling.net.CommunicationException;
 import com.kubling.net.ConnectionException;
 import org.junit.jupiter.api.Test;
 
+import javax.security.auth.login.LoginException;
 import java.io.IOException;
 import java.net.*;
 import java.sql.SQLException;
@@ -39,6 +44,45 @@ import static org.junit.jupiter.api.Assertions.*;
 
 
 public class TestSQLException {
+
+    @Test
+    public void testWrappedLogonExceptionRetainsAuthorizationState() {
+        LogonException rejection = new LogonException(new LoginException("arbitrary diagnostic"));
+
+        assertEquals("28000", KublingSQLException.create(rejection).getSQLState());
+        assertEquals("28000", KublingSQLException.create(new ConnectionException(rejection)).getSQLState());
+        assertEquals("28000", KublingSQLException.create(new CommunicationException(
+                new KublingComponentException(rejection))).getSQLState());
+        assertEquals("28000", KublingSQLException.create(new KublingRuntimeException(rejection)).getSQLState());
+    }
+
+    @Test
+    public void testSecurityAndComponentFailuresAreNotAuthenticationRejections() {
+        KublingSecurityException denied = new KublingSecurityException("authentication rejected");
+        denied.setCode("KBL30492");
+
+        assertEquals("50000", KublingSQLException.create(denied).getSQLState());
+        assertEquals("38000", KublingSQLException.create(new KublingComponentException(
+                "authentication rejected")).getSQLState());
+        assertEquals("08S01", KublingSQLException.create(new CommunicationException(
+                "authentication rejected")).getSQLState());
+        assertEquals("08001", KublingSQLException.create(new ConnectionException(
+                "authentication rejected")).getSQLState());
+        assertEquals("08S01", KublingSQLException.create(new InvalidSessionException()).getSQLState());
+        assertEquals("08001", KublingSQLException.create(new ConnectionException(
+                new LoginException("authentication rejected"))).getSQLState());
+    }
+
+    @Test
+    public void testExplicitSqlStateIsPreservedWithLogonCause() {
+        SQLException original = new SQLException("specific SQL state", "HY000", 42,
+                new LogonException(new LoginException("authentication rejected")));
+
+        KublingSQLException copy = KublingSQLException.create(new ConnectionException(original));
+
+        assertEquals("HY000", copy.getSQLState());
+        assertEquals(42, copy.getErrorCode());
+    }
 
     /*
      * Test method for 'com.metamatrix.jdbc.MMSQLException.MMSQLException()'

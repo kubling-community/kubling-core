@@ -28,16 +28,34 @@ import com.kubling.core.KublingException;
 import com.kubling.core.KublingRuntimeException;
 import com.kubling.core.util.ExternalizeUtil;
 import com.kubling.core.util.ObjectInputStreamWithClassloader;
-import com.kubling.core.util.ReflectionHelper;
 
 import java.io.*;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 
 
 public class ExceptionHolder implements Externalizable {
+
+    // Preserve the UID used by existing clients before static policy initialization was added.
+    @Serial
+    private static final long serialVersionUID = 4806584403379350586L;
+
+    // These exceptions are reconstructed from diagnostic fields only. This does not
+    // grant permission to deserialize their object graphs in the serialized block.
+    private static final Set<String> fallbackClasses = Set.of(
+            "java.io.IOException", "java.io.EOFException", "java.io.InvalidClassException",
+            "java.io.InvalidObjectException", "java.io.NotSerializableException",
+            "java.net.ConnectException", "java.net.MalformedURLException", "java.net.NoRouteToHostException",
+            "java.net.SocketException", "java.net.SocketTimeoutException", "java.net.UnknownHostException",
+            "java.sql.SQLException", "java.sql.SQLWarning", "java.security.GeneralSecurityException",
+            "javax.security.auth.login.LoginException", "javax.transaction.xa.XAException",
+            "com.kubling.core.crypto.CryptoException", "com.kubling.core.types.TransformationException",
+            "com.kubling.net.CommunicationException", "com.kubling.net.ConnectionException",
+            "com.kubling.net.socket.SingleInstanceCommunicationException",
+            "com.kubling.client.ProcedureErrorInstructionException", "com.kubling.jdbc.KublingSQLException",
+            "com.kubling.jdbc.KublingSQLWarning", "com.kubling.jdbc.PartialResultsWarning");
 
     private Throwable exception;
     private boolean nested = false;
@@ -84,7 +102,7 @@ public class ExceptionHolder implements Externalizable {
                 } catch (EOFException | OptionalDataException e) {
                     // Nothing to do here
                 }
-            } else if (!classNames.isEmpty() && classNames.getFirst().equals(SourceWarning.class.getName())) {
+            } else if (!classNames.isEmpty() && SourceWarning.class.getName().equals(classNames.getFirst())) {
                 try {
                     String connectorBindingName = in.readUTF();
                     String modelName = in.readUTF();
@@ -168,24 +186,34 @@ public class ExceptionHolder implements Externalizable {
             originalClass = classNames.getFirst();
         }
 
-        List<String> args = Arrays.asList(
-                CorePlugin.Util.getString("ExceptionHolder.converted_exception", message, originalClass));
+        String diagnostic = CorePlugin.Util.getString("ExceptionHolder.converted_exception", message, originalClass);
 
         Throwable result = null;
         for (String className : classNames) {
+            if (className == null) {
+                continue;
+            }
             try {
-                result = (Throwable) ReflectionHelper.create(className, args, ExceptionHolder.class.getClassLoader());
+                if (!fallbackClasses.contains(className)) {
+                    ObjectInputStreamWithClassloader.checkClass(className);
+                }
+                Class<? extends Throwable> type = Class.forName(className, false, ExceptionHolder.class.getClassLoader())
+                        .asSubclass(Throwable.class);
+                result = type.getConstructor(String.class).newInstance(diagnostic);
                 break;
-            } catch (KublingException e1) {
-                //
+            } catch (ReflectiveOperationException | ClassCastException | SecurityException | LinkageError e) {
+                // Try an explicitly permitted superclass without initializing a rejected class.
             }
         }
 
         if (result == null) {
-            result = new KublingRuntimeException(args.getFirst());
-        } else if (result instanceof KublingException) {
-            ((KublingException) result).setCode(code);
-            ((KublingException) result).setOriginalType(classNames.getFirst());
+            result = new KublingRuntimeException(diagnostic);
+        }
+        if (result instanceof KublingException checked) {
+            checked.setCode(code);
+            checked.setOriginalType(originalClass);
+        } else if (result instanceof KublingRuntimeException runtime) {
+            runtime.setCode(code);
         }
 
         result.setStackTrace(stackTrace);
@@ -209,8 +237,8 @@ public class ExceptionHolder implements Externalizable {
         // only for top level we would have the contents as not null.
         if (contents != null) {
             ByteArrayInputStream bais = new ByteArrayInputStream(contents);
-            try {
-                ObjectInputStream ois = new ObjectInputStreamWithClassloader(bais, ExceptionHolder.class.getClassLoader());
+            try (ObjectInputStream ois = new ObjectInputStreamWithClassloader(
+                    bais, ExceptionHolder.class.getClassLoader())) {
                 return (Throwable) ois.readObject();
             } catch (Exception e) {
                 //

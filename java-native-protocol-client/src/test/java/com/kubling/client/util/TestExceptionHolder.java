@@ -23,19 +23,35 @@
 package com.kubling.client.util;
 
 import com.kubling.client.SourceWarning;
+import com.kubling.client.ProcedureErrorInstructionException;
+import com.kubling.client.security.LogonException;
 import com.kubling.core.ExecutionDiagnosticException;
 import com.kubling.core.KublingException;
 import com.kubling.core.KublingProcessingException;
 import com.kubling.core.KublingRuntimeException;
+import com.kubling.core.crypto.CryptoException;
+import com.kubling.core.types.TransformationException;
+import com.kubling.core.util.ObjectInputStreamWithClassloader;
 import com.kubling.core.util.ReflectionHelper;
 import com.kubling.core.util.UnitTestUtil;
+import com.kubling.netty.handler.codec.serialization.CompactObjectInputStream;
+import com.kubling.netty.handler.codec.serialization.CompactObjectOutputStream;
+import com.kubling.jdbc.KublingSQLWarning;
+import com.kubling.jdbc.KublingSQLException;
+import com.kubling.jdbc.PartialResultsWarning;
+import com.kubling.net.CommunicationException;
+import com.kubling.net.ConnectionException;
+import com.kubling.net.socket.SingleInstanceCommunicationException;
 import org.junit.jupiter.api.Test;
 
+import javax.security.auth.login.LoginException;
+import javax.transaction.xa.XAException;
 import java.io.*;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -43,6 +59,208 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @SuppressWarnings("nls")
 public class TestExceptionHolder {
+
+    private static final AtomicInteger blockedInitializations = new AtomicInteger();
+    private static final AtomicInteger blockedConstructions = new AtomicInteger();
+    private static final AtomicInteger objectInitializations = new AtomicInteger();
+    private static final AtomicInteger objectConstructions = new AtomicInteger();
+
+    public static final class BlockedException extends Exception {
+        static {
+            blockedInitializations.incrementAndGet();
+        }
+
+        public BlockedException(String message) {
+            super(message);
+            blockedConstructions.incrementAndGet();
+        }
+    }
+
+    public static final class RegisteredNonThrowable {
+        static {
+            objectInitializations.incrementAndGet();
+        }
+
+        public RegisteredNonThrowable(String message) {
+            objectConstructions.incrementAndGet();
+        }
+    }
+
+    public static final class RegisteredException extends Exception {
+        public RegisteredException(String message) {
+            super(message);
+        }
+    }
+
+    @Test
+    public void testBlockedExceptionIsNotInitializedOrConstructed() throws Exception {
+        assertThrows(ClassNotFoundException.class,
+                () -> ObjectInputStreamWithClassloader.checkClass(BlockedException.class.getName()));
+
+        Throwable result = readFallback(List.of(BlockedException.class.getName()), null);
+
+        KublingRuntimeException diagnostic = assertInstanceOf(KublingRuntimeException.class, result);
+        assertTrue(diagnostic.getMessage().contains(BlockedException.class.getName()));
+        assertEquals("REMOTE_TEST", diagnostic.getCode());
+        assertEquals(0, blockedInitializations.get());
+        assertEquals(0, blockedConstructions.get());
+    }
+
+    @Test
+    public void testRegisteredNonThrowableIsNotInitializedOrConstructed() throws Exception {
+        ObjectInputStreamWithClassloader.registerSafeClass(RegisteredNonThrowable.class);
+
+        Throwable result = readFallback(List.of(RegisteredNonThrowable.class.getName()), null);
+
+        assertInstanceOf(KublingRuntimeException.class, result);
+        assertEquals(0, objectInitializations.get());
+        assertEquals(0, objectConstructions.get());
+    }
+
+    @Test
+    public void testRegisteredCustomExceptionAndNestedCause() throws Exception {
+        ObjectInputStreamWithClassloader.registerSafeClass(RegisteredException.class);
+
+        Throwable result = readFallback(List.of(RegisteredException.class.getName()),
+                new ExceptionHolder(new LoginException("nested authentication diagnostic"), true));
+
+        assertInstanceOf(RegisteredException.class, result);
+        assertInstanceOf(LoginException.class, result.getCause());
+        assertEquals("remoteMethod", result.getStackTrace()[0].getMethodName());
+    }
+
+    @Test
+    public void testUnknownExceptionRetainsAllowedSuperclassClassification() throws Exception {
+        Throwable result = readFallback(
+                List.of("unavailable.CustomLogonException", LogonException.class.getName()), null);
+
+        LogonException logon = assertInstanceOf(LogonException.class, result);
+        assertEquals("unavailable.CustomLogonException", logon.getOriginalType());
+        assertEquals("REMOTE_TEST", logon.getCode());
+    }
+
+    @Test
+    public void testProtocolExceptionFallbackKeepsConcreteTypes() throws Exception {
+        for (Class<? extends Throwable> type : List.of(CryptoException.class, TransformationException.class,
+                CommunicationException.class, ConnectionException.class, SingleInstanceCommunicationException.class,
+                ProcedureErrorInstructionException.class, KublingSQLException.class, KublingSQLWarning.class,
+                PartialResultsWarning.class, XAException.class)) {
+            Throwable original = type.getConstructor(String.class).newInstance("protocol diagnostic");
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (CompactObjectOutputStream out = new CompactObjectOutputStream(bytes)) {
+                out.writeObject(new ExceptionHolder(original, true));
+            }
+            try (CompactObjectInputStream in = new CompactObjectInputStream(
+                    new ByteArrayInputStream(bytes.toByteArray()), getClass().getClassLoader())) {
+                Throwable copy = ((ExceptionHolder) in.readObject()).getException();
+                assertEquals(type, copy.getClass());
+            }
+        }
+    }
+
+    private Throwable readFallback(List<String> names, ExceptionHolder cause) throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (CompactObjectOutputStream out = new CompactObjectOutputStream(bytes)) {
+            com.kubling.core.util.ExternalizeUtil.writeList(out, names);
+            out.writeObject("remote diagnostic");
+            out.writeObject(new StackTraceElement[]{new StackTraceElement("Remote", "remoteMethod", "Remote.java", 12)});
+            out.writeObject("REMOTE_TEST");
+            out.writeObject(cause);
+            out.writeObject(null);
+        }
+        try (CompactObjectInputStream in = new CompactObjectInputStream(
+                new ByteArrayInputStream(bytes.toByteArray()), getClass().getClassLoader())) {
+            ExceptionHolder holder = new ExceptionHolder();
+            holder.readExternal(in);
+            return holder.getException();
+        }
+    }
+
+    @Test
+    public void testLogonExceptionFallbackAfterRejectedSerializedCause() throws Exception {
+        LogonException exception = new LogonException(new LoginException("authentication rejected"));
+        exception.setCode("AUTH_TEST");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+            out.writeObject(exception);
+        }
+        try (ObjectInputStream in = new ObjectInputStreamWithClassloader(
+                new ByteArrayInputStream(bytes.toByteArray()), getClass().getClassLoader())) {
+            ClassNotFoundException failure = assertThrows(ClassNotFoundException.class, in::readObject);
+            assertEquals("Blocked class: javax.security.auth.login.LoginException", failure.getMessage());
+        }
+
+        assertLogonFallback(exception, false);
+    }
+
+    @Test
+    public void testLogonExceptionFallbackWithoutSerializedBlock() throws Exception {
+        LogonException exception = new LogonException(new LoginException("authentication rejected"));
+        exception.setCode("AUTH_TEST");
+
+        assertLogonFallback(exception, true);
+    }
+
+    @Test
+    public void testSanitizedLogonExceptionRetainsType() {
+        LogonException exception = new LogonException(new LoginException("authentication rejected"));
+        exception.setCode("AUTH_TEST");
+
+        LogonException copy = assertInstanceOf(LogonException.class, ExceptionUtil.sanitize(exception, true));
+
+        assertEquals(exception.getCode(), copy.getCode());
+        assertInstanceOf(LoginException.class, copy.getCause());
+        assertArrayEquals(exception.getStackTrace(), copy.getStackTrace());
+    }
+
+    private void assertLogonFallback(LogonException exception, boolean nested) throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (CompactObjectOutputStream out = new CompactObjectOutputStream(bytes)) {
+            out.writeObject(new ExceptionHolder(exception, nested));
+        }
+        try (CompactObjectInputStream in = new CompactObjectInputStream(
+                new ByteArrayInputStream(bytes.toByteArray()), getClass().getClassLoader())) {
+            ExceptionHolder holder = (ExceptionHolder) in.readObject();
+            LogonException copy = assertInstanceOf(LogonException.class, holder.getException());
+            assertEquals(exception.getCode(), copy.getCode());
+            assertEquals(LogonException.class.getName(), copy.getOriginalType());
+            assertInstanceOf(LoginException.class, copy.getCause());
+            assertArrayEquals(exception.getStackTrace(), copy.getStackTrace());
+        }
+    }
+
+    @Test
+    public void testVersion26_6LogonExceptionCompatibility() throws Exception {
+        // Written by unmodified kubling-client 26.6 with LogonException(LoginException).
+        String encoded =
+                "rO0ABXNyACdjb20ua3VibGluZy5jbGllbnQudXRpbC5FeGNlcHRpb25Ib2xkZXJCtGsMalvsOgwAAHhwdwQAAAAEdAAqY29t"
+                + "Lmt1YmxpbmcuY2xpZW50LnNlY3VyaXR5LkxvZ29uRXhjZXB0aW9udAA0Y29tLmt1YmxpbmcuY2xpZW50LnNlY3VyaXR5Lkt1"
+                + "YmxpbmdTZWN1cml0eUV4Y2VwdGlvbnQAK2NvbS5rdWJsaW5nLmNvcmUuS3VibGluZ1Byb2Nlc3NpbmdFeGNlcHRpb250ACFj"
+                + "b20ua3VibGluZy5jb3JlLkt1YmxpbmdFeGNlcHRpb250AC1BVVRIX1RFU1RfMjZfNiBsZWdhY3kgYXV0aGVudGljYXRpb24g"
+                + "cmVqZWN0ZWR1cgAeW0xqYXZhLmxhbmcuU3RhY2tUcmFjZUVsZW1lbnQ7AkYqPDz9IjkCAAB4cAAAAAB0AA5BVVRIX1RFU1Rf"
+                + "MjZfNnNxAH4AAHcEAAAAAnQAKGphdmF4LnNlY3VyaXR5LmF1dGgubG9naW4uTG9naW5FeGNlcHRpb250ACZqYXZhLnNlY3Vy"
+                + "aXR5LkdlbmVyYWxTZWN1cml0eUV4Y2VwdGlvbnQAHmxlZ2FjeSBhdXRoZW50aWNhdGlvbiByZWplY3RlZHVxAH4ABwAAAABw"
+                + "cHB4dXIAAltCrPMX+AYIVOACAAB4cAAAAvus7QAFc3IAKmNvbS5rdWJsaW5nLmNsaWVudC5zZWN1cml0eS5Mb2dvbkV4Y2Vw"
+                + "dGlvbsLWUVe6N1sbAgAAeHIANGNvbS5rdWJsaW5nLmNsaWVudC5zZWN1cml0eS5LdWJsaW5nU2VjdXJpdHlFeGNlcHRpb24I"
+                + "o7DPy4xJ7QIAAHhyACtjb20ua3VibGluZy5jb3JlLkt1YmxpbmdQcm9jZXNzaW5nRXhjZXB0aW9uyE0OLGhyyXgCAAB4cgAh"
+                + "Y29tLmt1YmxpbmcuY29yZS5LdWJsaW5nRXhjZXB0aW9u1ecZpIaU/C4CAAFMAARjb2RldAASTGphdmEvbGFuZy9TdHJpbmc7"
+                + "eHIAE2phdmEubGFuZy5FeGNlcHRpb27Q/R8+GjscxAIAAHhyABNqYXZhLmxhbmcuVGhyb3dhYmxl1cY1Jzl3uMsDAARMAAVj"
+                + "YXVzZXQAFUxqYXZhL2xhbmcvVGhyb3dhYmxlO0wADWRldGFpbE1lc3NhZ2VxAH4ABFsACnN0YWNrVHJhY2V0AB5bTGphdmEv"
+                + "bGFuZy9TdGFja1RyYWNlRWxlbWVudDtMABRzdXBwcmVzc2VkRXhjZXB0aW9uc3QAEExqYXZhL3V0aWwvTGlzdDt4cHNyAChq"
+                + "YXZheC5zZWN1cml0eS5hdXRoLmxvZ2luLkxvZ2luRXhjZXB0aW9uvxCG9XXf1RgCAAB4cgAmamF2YS5zZWN1cml0eS5HZW5l"
+                + "cmFsU2VjdXJpdHlFeGNlcHRpb24MavYmsrAVpQIAAHhxAH4ABXEAfgANdAAebGVnYWN5IGF1dGhlbnRpY2F0aW9uIHJlamVj"
+                + "dGVkdXIAHltMamF2YS5sYW5nLlN0YWNrVHJhY2VFbGVtZW50OwJGKjw8/SI5AgAAeHAAAAAAc3IAH2phdmEudXRpbC5Db2xs"
+                + "ZWN0aW9ucyRFbXB0eUxpc3R6uBe0PKee3gIAAHhweHEAfgAOdXEAfgAPAAAAAHEAfgASeHQADkFVVEhfVEVTVF8yNl82eA==";
+        try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(
+                Base64.getDecoder().decode(encoded)))) {
+            ExceptionHolder holder = (ExceptionHolder) in.readObject();
+            LogonException exception = assertInstanceOf(LogonException.class, holder.getException());
+            assertEquals("AUTH_TEST_26_6", exception.getCode());
+            assertInstanceOf(LoginException.class, exception.getCause());
+            assertEquals("Remote javax.security.auth.login.LoginException: legacy authentication rejected",
+                    exception.getCause().getMessage());
+        }
+    }
 
     private static final class CustomStream extends ObjectOutputStream {
         final AtomicInteger count = new AtomicInteger();
@@ -77,6 +295,7 @@ public class TestExceptionHolder {
 
     @Test
     public void testDeserializationUnknownException() throws Exception {
+        ObjectInputStreamWithClassloader.registerSafeClass(BadException.class);
         ClassLoader cl = new URLClassLoader(new URL[]{UnitTestUtil.getTestDataFile("test.jar").toURI().toURL()});
         Object obj = ReflectionHelper.create("test.Test", null, cl);
 
@@ -106,6 +325,7 @@ public class TestExceptionHolder {
 
     @Test
     public void testDeserializationUnknownChildException() throws Exception {
+        ObjectInputStreamWithClassloader.registerSafeClass(BadException2.class);
         ClassLoader cl = new URLClassLoader(new URL[]{UnitTestUtil.getTestDataFile("test.jar").toURI().toURL()});
         Exception obj = (Exception) ReflectionHelper.create("test.UnknownException", null, cl);
         obj.initCause(new SQLException("something bad happended"));

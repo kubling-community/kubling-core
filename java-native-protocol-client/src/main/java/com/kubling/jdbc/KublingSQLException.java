@@ -26,6 +26,7 @@ import com.kubling.client.ProcedureErrorInstructionException;
 import com.kubling.client.security.InvalidSessionException;
 import com.kubling.client.security.LogonException;
 import com.kubling.client.util.ExceptionUtil;
+import com.kubling.core.AuthorizationDeniedException;
 import com.kubling.core.KublingException;
 import com.kubling.core.KublingProcessingException;
 import com.kubling.core.KublingRuntimeException;
@@ -67,8 +68,10 @@ public class KublingSQLException extends SQLException {
     }
 
     public static KublingSQLException create(Throwable exception) {
-        if (exception instanceof KublingSQLException) {
-            return (KublingSQLException) exception;
+        if (exception instanceof KublingSQLException sqlException
+                && (SQLStates.INSUFFICIENT_PRIVILEGE.equals(sqlException.getSQLState())
+                || ExceptionUtil.getExceptionOfType(exception, AuthorizationDeniedException.class) == null)) {
+            return sqlException;
         }
         return create(exception, exception.getMessage());
     }
@@ -79,7 +82,11 @@ public class KublingSQLException extends SQLException {
     }
 
     private KublingSQLException(SQLException ex, String message, boolean addChildren) {
-        super(message, ex.getSQLState() == null ? SQLStates.DEFAULT : ex.getSQLState(), ex.getErrorCode(), ex);
+        this(ex, message, addChildren, ex.getSQLState());
+    }
+
+    private KublingSQLException(SQLException ex, String message, boolean addChildren, String sqlState) {
+        super(message, sqlState == null ? SQLStates.DEFAULT : sqlState, ex.getErrorCode(), ex);
         if (addChildren) {
             SQLException childException = ex.getNextException(); // this a child to the SQLException constructed from reason
 
@@ -97,12 +104,21 @@ public class KublingSQLException extends SQLException {
     public static KublingSQLException create(Throwable exception, String message) {
         message = getMessage(exception, message);
         Throwable origException = exception;
-        if (exception instanceof KublingSQLException
-                && message.equals(exception.getMessage())) {
-            return (KublingSQLException) exception;
+        boolean authorizationDenied =
+                ExceptionUtil.getExceptionOfType(exception, AuthorizationDeniedException.class) != null;
+        if (exception instanceof KublingSQLException sqlException
+                && message.equals(exception.getMessage())
+                && (!authorizationDenied || SQLStates.INSUFFICIENT_PRIVILEGE.equals(
+                        sqlException.getSQLState()))) {
+            return sqlException;
         }
-        if (exception instanceof SQLException) {
-            return new KublingSQLException((SQLException) exception, message, true);
+        if (exception instanceof SQLException sqlException) {
+            KublingSQLException result = new KublingSQLException(sqlException, message, true,
+                    authorizationDenied ? SQLStates.INSUFFICIENT_PRIVILEGE : sqlException.getSQLState());
+            if (authorizationDenied && exception instanceof KublingSQLException container) {
+                result.kublingCode = container.kublingCode;
+            }
+            return result;
         }
         String sqlState = null;
         int errorCode = 0;
@@ -115,7 +131,7 @@ public class KublingSQLException extends SQLException {
         String code = null;
         if (te != null && te.getCode() != null) {
             code = te.getCode();
-            if (errorCode == 0) {
+            if (errorCode == 0 || authorizationDenied) {
                 String intPart = code;
                 if (code.startsWith("KBL")) {
                     intPart = code.substring(3);
@@ -127,9 +143,15 @@ public class KublingSQLException extends SQLException {
                 }
             }
         }
-        if (sqlState == null) {
-            exception = findRootException(exception);
-            sqlState = determineSQLState(exception, sqlState);
+        if (authorizationDenied) {
+            sqlState = SQLStates.INSUFFICIENT_PRIVILEGE;
+        } else if (sqlState == null) {
+            if (ExceptionUtil.getExceptionOfType(exception, LogonException.class) != null) {
+                sqlState = SQLStates.INVALID_AUTHORIZATION_SPECIFICATION_NO_SUBCLASS;
+            } else {
+                exception = findRootException(exception);
+                sqlState = determineSQLState(exception, sqlState);
+            }
         }
         if (sqlState == null) {
             sqlState = SQLStates.DEFAULT;
