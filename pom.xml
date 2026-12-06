@@ -58,7 +58,7 @@
         <version.jackson>3.1.8</version.jackson>
         <version.google.guava>33.8.0-jre</version.google.guava>
         <version.google.gson>2.15.0</version.google.gson>
-        <version.opentelemetry>1.62.0</version.opentelemetry>
+        <version.opentelemetry>1.67.0</version.opentelemetry>
         <version.jcip-annotations>1.0-1</version.jcip-annotations>
         <version.hikaricp>6.3.3</version.hikaricp>
         <version.slf4j>2.0.20</version.slf4j>
