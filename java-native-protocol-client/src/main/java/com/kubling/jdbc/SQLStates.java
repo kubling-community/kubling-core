@@ -99,6 +99,10 @@ public class SQLStates {
      */
     public static final String INVALID_AUTHORIZATION_SPECIFICATION_NO_SUBCLASS = "28000";
 
+    /**
+     * Insufficient privilege (SQL 42501).
+     */
+    public static final String INSUFFICIENT_PRIVILEGE = "42501";
 
     // Class 38 - External Routine Exception (as defined by SQL spec):
     /**

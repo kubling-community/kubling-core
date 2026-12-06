@@ -22,6 +22,7 @@
 
 package com.kubling.net.socket;
 
+import com.kubling.client.TransactionCapabilities;
 import com.kubling.client.security.ILogon;
 import com.kubling.client.security.InvalidSessionException;
 import com.kubling.client.security.LogonException;
@@ -40,6 +41,7 @@ import java.lang.reflect.Proxy;
 import java.net.*;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -63,6 +65,8 @@ public class SocketServerConnection implements ServerConnection {
 
     private SocketServerInstance serverInstance;
     private LogonResult logonResult;
+    private volatile Optional<TransactionCapabilities> transactionCapabilities = Optional.empty();
+    private volatile TransactionCapabilities requiredTransactionCapabilities;
     private final ILogon logon;
     private boolean closed;
     private boolean failOver;
@@ -96,6 +100,11 @@ public class SocketServerConnection implements ServerConnection {
         }
         if (this.serverInstance != null && (!failOver || this.serverInstance.isOpen())) {
             return this.serverInstance;
+        }
+        if (requiredTransactionCapabilities != null) {
+            abort();
+            throw new CommunicationException(JDBCPlugin.Util.getString(
+                    "SocketServerConnection.transaction_capabilities_reconnect"));
         }
         List<HostInfo> hostKeys = new ArrayList<>(this.serverDiscovery.getKnownHosts());
         closeServerInstance();
@@ -142,7 +151,7 @@ public class SocketServerConnection implements ServerConnection {
 
         updateConnectionProperties(connProps, instance.getLocalAddress(), true, this.connectionFactory);
 
-        LogonResult newResult = newLogon.logon(connProps);
+        LogonResult newResult = newLogon.logon(TransactionCapabilities.offer(connProps));
 
         AuthenticationType type = (AuthenticationType) newResult.getProperty(ILogon.AUTH_TYPE);
 
@@ -151,9 +160,26 @@ public class SocketServerConnection implements ServerConnection {
             throw new LogonException(JDBCPlugin.Event.KBL20034, JDBCPlugin.Util.gs(JDBCPlugin.Event.KBL20034, type));
         }
 
+        Optional<TransactionCapabilities> capabilities;
+        try {
+            capabilities = TransactionCapabilities.parse(newResult);
+        } catch (IllegalArgumentException e) {
+            abort();
+            throw new CommunicationException(e, JDBCPlugin.Util.getString(
+                    "SocketServerConnection.invalid_transaction_capabilities", e.getMessage()));
+        }
+        if (requiredTransactionCapabilities != null
+                && capabilities.filter(requiredTransactionCapabilities::equals).isEmpty()) {
+            abort();
+            throw new CommunicationException(JDBCPlugin.Util.getString(
+                    "SocketServerConnection.transaction_capabilities_changed"));
+        }
+
+        capabilities.ifPresent(value -> this.requiredTransactionCapabilities = value);
         logoff();
 
         this.logonResult = newResult;
+        this.transactionCapabilities = capabilities;
     }
 
     public static void updateConnectionProperties(
@@ -257,7 +283,11 @@ public class SocketServerConnection implements ServerConnection {
                             return super.invoke(proxy, method, args);
                         } catch (Exception e) {
                             if (ExceptionUtil.getExceptionOfType(e, InvalidSessionException.class) != null) {
-                                disconnect();
+                                if (requiredTransactionCapabilities != null) {
+                                    abort();
+                                } else {
+                                    disconnect();
+                                }
                             }
                             throw e;
                         }
@@ -307,6 +337,7 @@ public class SocketServerConnection implements ServerConnection {
 
     private void disconnect() {
         this.logonResult = null;
+        this.transactionCapabilities = Optional.empty();
     }
 
     private synchronized ResultsFuture<?> isOpen()
@@ -329,6 +360,11 @@ public class SocketServerConnection implements ServerConnection {
 
     public LogonResult getLogonResult() {
         return logonResult;
+    }
+
+    @Override
+    public Optional<TransactionCapabilities> getTransactionCapabilities() {
+        return transactionCapabilities;
     }
 
     synchronized void closeServerInstance() {

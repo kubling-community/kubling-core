@@ -23,6 +23,7 @@
 package com.kubling.jdbc;
 
 import com.kubling.client.DQP;
+import com.kubling.client.RequestMessage;
 import com.kubling.client.security.LogonResult;
 import com.kubling.client.security.SessionToken;
 import com.kubling.client.util.ResultsFuture;
@@ -69,6 +70,8 @@ public class TestConnection {
         ServerConnection mock = mock(ServerConnection.class);
         DQP dqp = mock(DQP.class);
         try {
+            Mockito.doReturn(ResultsFuture.NULL_FUTURE).when(dqp).begin();
+            Mockito.doReturn(ResultsFuture.NULL_FUTURE).when(dqp).commit();
             when(dqp.start(Mockito.any(), Mockito.anyInt(), Mockito.anyInt())).then((Answer) invocation -> ResultsFuture.NULL_FUTURE);
             when(dqp.rollback(Mockito.any())).then((Answer) invocation -> ResultsFuture.NULL_FUTURE);
             when(dqp.rollback()).then((Answer) invocation -> ResultsFuture.NULL_FUTURE);
@@ -91,6 +94,24 @@ public class TestConnection {
                 new LogonResult(
                         new SessionToken(1, "admin"), STD_DATABASE_NAME, "fake"));
         return new ConnectionImpl(mock, props, url);
+    }
+
+    static ConnectionImpl mockConnection() {
+        ConnectionImpl connection = mock(ConnectionImpl.class);
+        try {
+            when(connection.prepareRequest(Mockito.any(), Mockito.any())).thenAnswer(invocation -> {
+                RequestMessage request = invocation.getArgument(0);
+                request.setTransactionIsolation(connection.getTransactionIsolation());
+                return ResultsFuture.NULL_FUTURE;
+            });
+            Mockito.doReturn(ResultsFuture.NULL_FUTURE).when(connection)
+                    .submitStartLocalTransaction(Mockito.any());
+            Mockito.doReturn(ResultsFuture.NULL_FUTURE).when(connection)
+                    .submitSetAutoCommitTrue(Mockito.anyBoolean(), Mockito.any());
+        } catch (SQLException e) {
+            throw new AssertionError(e);
+        }
+        return connection;
     }
 
     @Test

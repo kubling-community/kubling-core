@@ -44,6 +44,8 @@ public class ReaderInputStream extends InputStream {
     private final ByteBuffer bb;
     private boolean done;
     private boolean wasOverflow;
+    private boolean endOfInput;
+    private boolean flushing;
     private final CharsetEncoder encoder;
     private final byte[] singleByte = new byte[1];
 
@@ -66,6 +68,7 @@ public class ReaderInputStream extends InputStream {
         this.encoder = encoder;
         this.encoder.reset();
         this.cb = CharBuffer.allocate(bufferSize);
+        this.cb.limit(0);
         this.bb = ByteBuffer.allocate(bufferSize);
         this.bb.limit(0);
     }
@@ -79,50 +82,38 @@ public class ReaderInputStream extends InputStream {
             return 0;
         }
         while (!done && !bb.hasRemaining()) {
-            int read = 0;
-            int pos = cb.position();
-            if (!wasOverflow) {
+            if (!wasOverflow && !endOfInput) {
+                // Keep unconsumed characters even when the previous encode
+                // underflowed after draining an overflow, without a Reader read.
+                cb.compact();
+                if (!cb.hasRemaining()) {
+                    throw bufferTooSmall();
+                }
+                int read;
                 while ((read = reader.read(cb)) == 0) {
                     //blocking read
                 }
+                endOfInput = read == -1;
                 cb.flip();
             }
             bb.clear();
-            CoderResult cr = encoder.encode(cb, bb, read == -1);
-            checkResult(cr);
-            if (read == -1 && !wasOverflow) {
-                cr = encoder.flush(bb);
+            if (!flushing) {
+                CoderResult cr = encoder.encode(cb, bb, endOfInput);
                 checkResult(cr);
-                if (!wasOverflow) {
-                    done = true;
-                }
+                flushing = endOfInput && !wasOverflow;
             }
-            if (!wasOverflow) {
-                if (read != 0 && cb.position() != read + pos) {
-                    cb.compact();
-                } else {
-                    cb.clear();
-                }
+            if (flushing) {
+                CoderResult cr = encoder.flush(bb);
+                checkResult(cr);
+                done = !wasOverflow;
             }
             bb.flip();
         }
-        len = Math.min(len, bb.remaining());
-
-        if (len == 0) {
-            if (done) {
-                return -1;
-            } else {
-                // Not done, but no data: we must try again, or block
-                // Returning 0 is illegal in InputStream, and it was causing issues when the instance was restarted
-                int b = read(); // recursive call to read one byte
-                if (b == -1) {
-                    return -1;
-                }
-                bbuf[off] = (byte) b;
-                return 1;
-            }
+        if (!bb.hasRemaining()) {
+            return -1;
         }
 
+        len = Math.min(len, bb.remaining());
         bb.get(bbuf, off, len);
         return len;
     }
@@ -130,7 +121,9 @@ public class ReaderInputStream extends InputStream {
     private void checkResult(CoderResult cr) throws IOException {
         if (cr.isOverflow()) {
             wasOverflow = true;
-            assert bb.position() > 0;
+            if (bb.position() == 0) {
+                throw bufferTooSmall();
+            }
         } else if (!cr.isUnderflow()) {
             try {
                 cr.throwException();
@@ -140,6 +133,10 @@ public class ReaderInputStream extends InputStream {
         } else {
             wasOverflow = false;
         }
+    }
+
+    private IOException bufferTooSmall() {
+        return new IOException("Buffer size " + cb.capacity() + " is too small for " + encoder.charset().displayName());
     }
 
     @Override

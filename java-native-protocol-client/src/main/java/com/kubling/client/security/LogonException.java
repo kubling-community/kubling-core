@@ -50,6 +50,15 @@ public class LogonException extends KublingSecurityException {
     }
 
     /**
+     * Constructs an instance with a message, including during remote exception reconstruction.
+     *
+     * @param message the detail message
+     */
+    public LogonException(String message) {
+        super(message);
+    }
+
+    /**
      * Construct an instance with the message and error code specified.
      *
      * @param message A message describing the exception

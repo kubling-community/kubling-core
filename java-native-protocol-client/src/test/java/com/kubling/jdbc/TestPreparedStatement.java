@@ -32,6 +32,7 @@ import com.kubling.core.KublingException;
 import com.kubling.core.types.BlobImpl;
 import com.kubling.core.types.DataTypeManager;
 import com.kubling.core.util.AccessibleBufferedInputStream;
+import com.kubling.core.util.ObjectInputStreamWithClassloader;
 import com.kubling.net.ServerConnection;
 import com.kubling.net.socket.Message;
 import com.kubling.net.socket.ServiceInvocationStruct;
@@ -45,7 +46,10 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.sql.*;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -58,6 +62,85 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 public class TestPreparedStatement {
 
+    @Test
+    public void testLocalDateTimeBindingsUseTimestampProtocol() throws Exception {
+        PreparedStatementImpl statement = getMMPreparedStatement("SELECT ?, ?, ?, ?, ?");
+        LocalDateTime value = LocalDateTime.of(2026, 12, 5, 1, 2, 3, 123_456_789);
+
+        bindLocalDateTimeVariants(statement, value);
+
+        assertTimestampParametersRoundTrip(statement, Timestamp.valueOf(value));
+        ParameterType timestampType = new ParameterType(Types.TIMESTAMP, DataTypeManager.DefaultDataTypes.TIMESTAMP);
+        assertEquals(Arrays.asList(null, timestampType, timestampType, timestampType, timestampType),
+                statement.getParameterTypes());
+    }
+
+    @Test
+    public void testLocalDateTimeUsesExistingClientServerAndCalendarRules() throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("GMT+02:00"));
+            for (int serverOffset : new int[]{2, -7, 9}) {
+                ConnectionImpl connection = TestConnection.mockConnection();
+                ServerConnection serverConnection = Mockito.mock(ServerConnection.class);
+                LogonResult logonResult = Mockito.mock(LogonResult.class);
+                Mockito.when(connection.getServerConnection()).thenReturn(serverConnection);
+                Mockito.when(serverConnection.getLogonResult()).thenReturn(logonResult);
+                Mockito.when(logonResult.getTimeZone()).thenReturn(
+                        TimeZone.getTimeZone(ZoneOffset.ofHours(serverOffset)));
+                PreparedStatementImpl statement = getMMPreparedStatement(connection, "SELECT ?, ?, ?, ?, ?, ?, ?, ?");
+                LocalDateTime value = LocalDateTime.of(2026, 12, 5, 1, 2, 3, 987_654_321);
+                Timestamp timestamp = Timestamp.valueOf(value);
+
+                bindLocalDateTimeVariants(statement, value);
+                statement.setTimestamp(6, timestamp);
+                statement.setObject(7, timestamp);
+                statement.setTimestamp(8, Timestamp.from(value.toInstant(ZoneOffset.ofHours(-3))),
+                        Calendar.getInstance(TimeZone.getTimeZone("GMT-03:00")));
+
+                Timestamp expected = Timestamp.from(value.toInstant(ZoneOffset.ofHours(serverOffset)));
+                assertTimestampParametersRoundTrip(statement, expected);
+                assertEquals(Timestamp.valueOf(value), timestamp);
+                assertEquals(987_654_321, timestamp.getNanos());
+            }
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    private void bindLocalDateTimeVariants(PreparedStatementImpl statement, LocalDateTime value) throws SQLException {
+        statement.setObject(1, value);
+        statement.setObject(2, value, Types.TIMESTAMP);
+        statement.setObject(3, value, Types.TIMESTAMP, 9);
+        statement.setObject(4, value, JDBCType.TIMESTAMP);
+        statement.setObject(5, value, JDBCType.TIMESTAMP, 9);
+    }
+
+    private void assertTimestampParametersRoundTrip(PreparedStatementImpl statement, Timestamp expected) throws Exception {
+        RequestMessage request = statement.createRequestMessage(
+                new String[]{statement.prepareSql}, false, RequestMessage.ResultsMode.EITHER);
+        for (Object parameter : request.getParameterValues()) {
+            Timestamp timestamp = assertInstanceOf(Timestamp.class, parameter);
+            assertEquals(expected, timestamp);
+            assertEquals(expected.getNanos(), timestamp.getNanos());
+        }
+        Message message = new Message();
+        message.setContents(new ServiceInvocationStruct(new Object[]{1L, request}, "executeRequest", DQP.class));
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectEncoderOutputStream out = new ObjectEncoderOutputStream(new DataOutputStream(bytes), 512)) {
+            out.writeObject(message);
+        }
+        assertFalse(new String(bytes.toByteArray(), StandardCharsets.ISO_8859_1).contains("java.time.Ser"));
+        try (ObjectDecoderInputStream in = new ObjectDecoderInputStream(
+                new AccessibleBufferedInputStream(new ByteArrayInputStream(bytes.toByteArray()), 8192),
+                getClass().getClassLoader(), 1024 * 1024)) {
+            Message decoded = (Message) in.readObject();
+            RequestMessage copy = (RequestMessage) ((ServiceInvocationStruct) decoded.getContents()).args[1];
+            assertEquals(request.getParameterValues(), copy.getParameterValues());
+        }
+        assertThrows(ClassNotFoundException.class, () -> ObjectInputStreamWithClassloader.checkClass("java.time.Ser"));
+    }
+
     /**
      * Verify that the <code>executeBatch()</code> method of <code>
      * MMPreparedStatement</code> is resulting in the correct command,
@@ -69,7 +152,7 @@ public class TestPreparedStatement {
     @Test
     public void testBatchedUpdateExecution() throws Exception {
         // Build up a fake connection instance for use with the prepared statement
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         Mockito.when(conn.getConnectionProps()).thenReturn(new Properties());
         DQP dqp = Mockito.mock(DQP.class);
         ServerConnection serverConn = Mockito.mock(ServerConnection.class);
@@ -253,7 +336,7 @@ public class TestPreparedStatement {
             expected[i] = (byte) (i * 31 + 17);
         }
 
-        ConnectionImpl connection = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl connection = TestConnection.mockConnection();
         Mockito.when(connection.getConnectionProps()).thenReturn(new Properties());
         ServerConnection serverConnection = Mockito.mock(ServerConnection.class);
         LogonResult logonResult = Mockito.mock(LogonResult.class);
@@ -620,7 +703,7 @@ public class TestPreparedStatement {
      * @return an instance of TestableMMPreparedStatement
      */
     protected PreparedStatementImpl getMMPreparedStatement(final String sql) throws SQLException {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         ServerConnection serverConn = Mockito.mock(ServerConnection.class);
         LogonResult logonResult = Mockito.mock(LogonResult.class);
 

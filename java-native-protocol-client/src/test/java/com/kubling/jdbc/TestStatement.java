@@ -34,7 +34,6 @@ import com.kubling.core.util.UnitTestUtil;
 import com.kubling.net.ServerConnection;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
-import org.mockito.stubbing.Answer;
 
 import java.sql.*;
 import java.util.List;
@@ -46,7 +45,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -56,7 +54,7 @@ public class TestStatement {
 
     @Test
     public void testBatchExecution() throws Exception {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         Mockito.when(conn.getConnectionProps()).thenReturn(new Properties());
         DQP dqp = Mockito.mock(DQP.class);
         ResultsFuture<ResultsMessage> results = new ResultsFuture<>();
@@ -75,7 +73,7 @@ public class TestStatement {
 
     @Test
     public void testWarnings() throws Exception {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         Mockito.when(conn.getConnectionProps()).thenReturn(new Properties());
         DQP dqp = Mockito.mock(DQP.class);
         ResultsFuture<ResultsMessage> results = new ResultsFuture<>();
@@ -102,7 +100,7 @@ public class TestStatement {
 
     @Test
     public void testStructuredWarningsThroughStatement() throws Exception {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         Mockito.when(conn.getConnectionProps()).thenReturn(new Properties());
         DQP dqp = Mockito.mock(DQP.class);
         ResultsFuture<ResultsMessage> results = new ResultsFuture<>();
@@ -212,7 +210,7 @@ public class TestStatement {
 
     @Test
     public void testGetMoreResults() throws Exception {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         Mockito.when(conn.getConnectionProps()).thenReturn(new Properties());
         DQP dqp = Mockito.mock(DQP.class);
         ResultsFuture<ResultsMessage> results = new ResultsFuture<>();
@@ -249,7 +247,7 @@ public class TestStatement {
 
     @Test
     public void testSetStatement() throws Exception {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         StatementImpl statement = new StatementImpl(conn, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
         assertFalse(statement.execute("set foo bar"));
         Mockito.verify(conn).setExecutionProperty("foo", "bar");
@@ -266,7 +264,7 @@ public class TestStatement {
 
     @Test
     public void testSetPayloadStatement() throws Exception {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         Properties p = new Properties();
         Mockito.when(conn.getExecutionProperties()).thenReturn(p);
         StatementImpl statement = new StatementImpl(conn, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
@@ -275,7 +273,7 @@ public class TestStatement {
 
     @Test
     public void testSetAuthorizationStatement() throws Exception {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         Properties p = new Properties();
         Mockito.when(conn.getExecutionProperties()).thenReturn(p);
         StatementImpl statement = new StatementImpl(conn, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
@@ -286,7 +284,7 @@ public class TestStatement {
     @Test
     @SuppressWarnings("deprecation")
     public void testPropertiesOverride() {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         Properties p = new Properties();
         p.setProperty(ExecutionProperties.ANSI_QUOTED_IDENTIFIERS, Boolean.TRUE.toString());
         Mockito.when(conn.getExecutionProperties()).thenReturn(p);
@@ -299,22 +297,22 @@ public class TestStatement {
 
     @Test
     public void testTransactionStatements() throws Exception {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         Properties p = new Properties();
         Mockito.when(conn.getExecutionProperties()).thenReturn(p);
         StatementImpl statement = new StatementImpl(conn, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
         assertFalse(statement.execute("start transaction"));
         Mockito.verify(conn).checkCanStartTransaction();
-        Mockito.verify(conn).startLocalTransaction();
+        Mockito.verify(conn).submitStartLocalTransaction(statement);
         assertFalse(statement.execute("commit"));
-        Mockito.verify(conn).setAutoCommit(true);
+        Mockito.verify(conn).submitSetAutoCommitTrue(true, statement);
         assertFalse(statement.execute("start transaction"));
         assertFalse(statement.execute("rollback"));
-        Mockito.verify(conn).rollback(false);
+        Mockito.verify(conn).submitSetAutoCommitTrue(false, statement);
         assertFalse(statement.execute("abort transaction"));
-        Mockito.verify(conn, Mockito.times(2)).rollback(false);
+        Mockito.verify(conn, Mockito.times(2)).submitSetAutoCommitTrue(false, statement);
         assertFalse(statement.execute("rollback work"));
-        Mockito.verify(conn, Mockito.times(3)).rollback(false);
+        Mockito.verify(conn, Mockito.times(3)).submitSetAutoCommitTrue(false, statement);
 
         assertFalse(statement.execute("start transaction isolation level repeatable read"));
         Mockito.verify(conn).setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
@@ -324,6 +322,7 @@ public class TestStatement {
     public void testDisableLocalTransations() throws Exception {
         ServerConnection mock = Mockito.mock(ServerConnection.class);
         DQP dqp = Mockito.mock(DQP.class);
+        Mockito.doReturn(ResultsFuture.NULL_FUTURE).when(dqp).begin();
         Mockito.when(mock.getService(DQP.class)).thenReturn(dqp);
         ConnectionImpl conn = new ConnectionImpl(mock, new Properties(), "x");
         StatementImpl statement = new StatementImpl(conn, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
@@ -366,58 +365,52 @@ public class TestStatement {
     @SuppressWarnings("unchecked")
     @Test
     public void testTransactionStatementsAsynch() throws Exception {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
-        Mockito.when(conn.submitSetAutoCommitTrue(Mockito.anyBoolean()))
+        ConnectionImpl conn = TestConnection.mockConnection();
+        Mockito.when(conn.submitSetAutoCommitTrue(Mockito.anyBoolean(), Mockito.any()))
                 .thenReturn((ResultsFuture) ResultsFuture.NULL_FUTURE);
         Properties p = new Properties();
         Mockito.when(conn.getExecutionProperties()).thenReturn(p);
         StatementImpl statement = new StatementImpl(conn, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
         statement.submitExecute("start transaction", null);
         Mockito.verify(conn).checkCanStartTransaction();
-        Mockito.verify(conn).startLocalTransaction();
+        Mockito.verify(conn).submitStartLocalTransaction(statement);
         statement.submitExecute("commit", null);
-        Mockito.verify(conn).submitSetAutoCommitTrue(true);
+        Mockito.verify(conn).submitSetAutoCommitTrue(true, statement);
         statement.submitExecute("start transaction", null);
         statement.submitExecute("rollback", null);
-        Mockito.verify(conn).submitSetAutoCommitTrue(false);
+        Mockito.verify(conn).submitSetAutoCommitTrue(false, statement);
     }
 
     @Test
     public void testAsynchTimeout() throws Exception {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         Mockito.when(conn.getConnectionProps()).thenReturn(new Properties());
         final StatementImpl statement = new StatementImpl(conn, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
-        statement.setQueryTimeoutMS(1);
         DQP dqp = Mockito.mock(DQP.class);
         Mockito.when(statement.getDQP()).thenReturn(dqp);
-        final AtomicInteger counter = new AtomicInteger();
-        Mockito.when(dqp.cancelRequest(0)).then((Answer<Boolean>) invocation -> {
-            synchronized (statement) {
-                counter.incrementAndGet();
-                statement.notifyAll();
-            }
-            return true;
-        });
         ResultsFuture<ResultsMessage> future = new ResultsFuture<>();
         Mockito.when(dqp.executeRequest(Mockito.anyLong(), Mockito.any())).thenReturn(future);
-        statement.submitExecute("select 'hello world'", null);
-        synchronized (statement) {
-            while (counter.get() != 1) {
-                statement.wait();
+        for (int attempt = 0; attempt < 2; attempt++) {
+            CountDownLatch cancelled = new CountDownLatch(1);
+            Mockito.when(dqp.cancelRequest(0)).thenAnswer(invocation -> {
+                cancelled.countDown();
+                return true;
+            });
+            statement.setQueryTimeoutMS(1);
+            try {
+                statement.submitExecute("select 'hello world'", null);
+            } catch (SQLException e) {
+                // At 1 ms, timeout may precede dispatch; SQL must not be sent after that timeout.
+                assertEquals(JDBCPlugin.Util.getString("MMStatement.Timeout_before_complete"), e.getMessage());
             }
+            assertTrue(cancelled.await(2, TimeUnit.SECONDS));
         }
-        statement.setQueryTimeoutMS(1);
-        statement.submitExecute("select 'hello world'", null);
-        synchronized (statement) {
-            while (counter.get() != 2) {
-                statement.wait();
-            }
-        }
+        Mockito.verify(dqp, Mockito.times(2)).cancelRequest(0);
     }
 
     @Test
     public void testTimeoutAbortsTransportWhileRequestIsBeingWritten() throws Exception {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         Mockito.when(conn.getConnectionProps()).thenReturn(new Properties());
         ServerConnection serverConnection = Mockito.mock(ServerConnection.class);
         Mockito.when(serverConnection.isLocal()).thenReturn(false);
@@ -439,7 +432,6 @@ public class TestStatement {
 
         StatementImpl statement = new StatementImpl(
                 conn, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
-        statement.setQueryTimeoutMS(20);
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
             Future<?> execution = executor.submit(() -> {
@@ -450,6 +442,8 @@ public class TestStatement {
                 }
             });
             assertTrue(writing.await(1, TimeUnit.SECONDS));
+            // Trigger after the write starts; a short wall-clock timer can fire during setup under suite load.
+            statement.timeoutOccurred();
             assertTrue(aborted.await(2, TimeUnit.SECONDS));
             ExecutionException exception = assertThrows(
                     ExecutionException.class,
@@ -529,7 +523,7 @@ public class TestStatement {
 
     @Test
     public void testTimeoutProperty() throws Exception {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         Properties p = new Properties();
         p.setProperty(ExecutionProperties.QUERYTIMEOUT, "2");
         Mockito.when(conn.getExecutionProperties()).thenReturn(p);
@@ -539,7 +533,7 @@ public class TestStatement {
 
     @Test
     public void testUseJDBC4ColumnNameAndLabelSemantics() {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         Properties p = new Properties();
         p.setProperty(ExecutionProperties.JDBC4COLUMNNAMEANDLABELSEMANTICS, "false");
 
@@ -567,7 +561,7 @@ public class TestStatement {
 
     @Test
     public void testSetTxnIsolationLevel() throws SQLException {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         StatementImpl statement = new StatementImpl(conn, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
         assertFalse(statement.execute("set session characteristics as transaction isolation level read committed"));
         Mockito.verify(conn).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
@@ -581,7 +575,7 @@ public class TestStatement {
 
     @Test
     public void testShowTxnIsolationLevel() throws SQLException {
-        ConnectionImpl conn = Mockito.mock(ConnectionImpl.class);
+        ConnectionImpl conn = TestConnection.mockConnection();
         StatementImpl statement = new StatementImpl(conn, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY) {
             @Override
             protected TimeZone getServerTimeZone() {

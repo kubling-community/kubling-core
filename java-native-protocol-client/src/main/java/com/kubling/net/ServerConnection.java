@@ -22,7 +22,10 @@
 
 package com.kubling.net;
 
+import com.kubling.client.TransactionCapabilities;
 import com.kubling.client.security.LogonResult;
+
+import java.util.Optional;
 
 public interface ServerConnection {
 
@@ -43,6 +46,17 @@ public interface ServerConnection {
     boolean isOpen(long msToTest);
 
     LogonResult getLogonResult();
+
+    /**
+     * Returns the session/VDB guarantees, or empty when no common contract was
+     * negotiated. Existing implementations can expose the descriptor through
+     * their logon result without implementing a new abstract SPI method.
+     *
+     * @throws IllegalArgumentException if a local implementation publishes a malformed descriptor
+     */
+    default Optional<TransactionCapabilities> getTransactionCapabilities() {
+        return TransactionCapabilities.parse(getLogonResult());
+    }
 
     boolean isSameInstance(ServerConnection conn) throws CommunicationException;
 

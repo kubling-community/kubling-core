@@ -305,7 +305,7 @@ public class TestMultipleResults {
     }
 
     private static StatementImpl statement(DQP dqp, int resultSetType) throws Exception {
-        ConnectionImpl connection = mock(ConnectionImpl.class);
+        ConnectionImpl connection = TestConnection.mockConnection();
         when(connection.getConnectionProps()).thenReturn(new Properties());
         when(connection.getExecutionProperties()).thenReturn(new Properties());
         when(connection.getDQP()).thenReturn(dqp);

@@ -19,14 +19,19 @@
 package com.kubling.net.socket;
 
 import com.kubling.net.HostInfo;
+import com.kubling.net.CommunicationException;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.security.GeneralSecurityException;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -39,8 +44,54 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.*;
 
 public class TestOioObjectChannelFactory {
+
+    @Test
+    public void testTlsUsesSnapshotOfConnectionProperties() throws Exception {
+        Properties inherited = new Properties();
+        inherited.setProperty(SocketUtil.PROVIDER, "bcjsse");
+        Properties props = new Properties(inherited);
+        props.setProperty(SocketUtil.TRUSTSTORE_FILENAME, "tls/truststore.p12");
+        OioObjectChannelFactory factory = new OioObjectChannelFactory(props);
+        props.setProperty(SocketUtil.PROVIDER, "changed-after-creation");
+        props.setProperty(SocketUtil.TRUSTSTORE_FILENAME, "changed-after-creation");
+        SocketUtil.SSLSocketFactory ssl = mock(SocketUtil.SSLSocketFactory.class);
+        Socket socket = mock(Socket.class);
+        when(socket.getInputStream()).thenReturn(new ByteArrayInputStream(new byte[0]));
+        when(socket.getOutputStream()).thenReturn(new ByteArrayOutputStream());
+        when(ssl.getSocket("localhost", 31000)).thenReturn(socket);
+        try (MockedStatic<SocketUtil> utilities = mockStatic(SocketUtil.class)) {
+            utilities.when(() -> SocketUtil.getClientSSLSocketFactory(any())).thenAnswer(invocation -> {
+                Properties selected = invocation.getArgument(0);
+                assertEquals("bcjsse", selected.getProperty(SocketUtil.PROVIDER));
+                assertEquals("tls/truststore.p12", selected.getProperty(SocketUtil.TRUSTSTORE_FILENAME));
+                return ssl;
+            });
+            HostInfo host = new HostInfo("localhost", 31000);
+            host.setSsl(true);
+            ObjectChannel channel = factory.createObjectChannel(host);
+            channel.close();
+            verify(ssl).getSocket("localhost", 31000);
+            verify(socket).close();
+        }
+    }
+
+    @Test
+    public void testUnavailableProviderIsReportedWithoutOpeningSocket() throws Exception {
+        OioObjectChannelFactory factory = new OioObjectChannelFactory(new Properties());
+        HostInfo host = new HostInfo("localhost", 31000);
+        host.setSsl(true);
+        try (MockedStatic<SocketUtil> utilities = mockStatic(SocketUtil.class)) {
+            utilities.when(() -> SocketUtil.getClientSSLSocketFactory(any()))
+                    .thenThrow(new GeneralSecurityException("BCJSSE unavailable"));
+            CommunicationException failure = assertThrows(CommunicationException.class,
+                    () -> factory.createObjectChannel(host));
+            assertEquals("KBL20027", failure.getCode());
+            assertTrue(failure.getMessage().contains("BCJSSE unavailable"));
+        }
+    }
 
     private static final class CloseAwareBlockingInputStream extends InputStream {
         private final CountDownLatch reading = new CountDownLatch(1);

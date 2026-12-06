@@ -22,6 +22,7 @@
 
 package com.kubling.jdbc;
 
+import com.kubling.client.TransactionCapabilities;
 import com.kubling.client.metadata.ResultsMetadataConstants;
 import com.kubling.core.CoreConstants;
 import com.kubling.core.types.DataTypeManager;
@@ -741,7 +742,9 @@ public class DatabaseMetaDataImpl extends WrapperImpl implements DatabaseMetaDat
     }
 
     public int getDefaultTransactionIsolation() {
-        return ConnectionImpl.DEFAULT_ISOLATION;
+        return driverConnection.getTransactionCapabilities()
+                .map(TransactionCapabilities::getDefaultIsolation)
+                .orElse(ConnectionImpl.DEFAULT_ISOLATION);
     }
 
     /**
@@ -2368,11 +2371,13 @@ public class DatabaseMetaDataImpl extends WrapperImpl implements DatabaseMetaDat
     }
 
     public boolean supportsTransactionIsolationLevel(int level) {
-        return false;
+        return driverConnection.getTransactionCapabilities()
+                .map(capabilities -> capabilities.supportsIsolationLevel(level)).orElse(false);
     }
 
     public boolean supportsTransactions() {
-        return true;
+        return driverConnection.getTransactionCapabilities()
+                .map(TransactionCapabilities::supportsTransactions).orElse(true);
     }
 
     public boolean supportsUnion() {

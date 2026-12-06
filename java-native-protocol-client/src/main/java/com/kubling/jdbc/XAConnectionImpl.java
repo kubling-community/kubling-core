@@ -84,7 +84,7 @@ public class XAConnectionImpl implements XAConnection, XAResource {
                         }
                     }
                 }
-                if (ex != null) {
+                if (ex != null || proxiedConnection.getTransactionFailure() != null) {
                     SQLException se;
                     if (e.getCause() instanceof SQLException) {
                         se = (SQLException) e.getCause();
@@ -97,8 +97,13 @@ public class XAConnectionImpl implements XAConnection, XAResource {
             }
         }
 
-        void close() {
+        void close() throws SQLException {
             this.proxiedConnection.recycleConnection();
+            if (this.proxiedConnection.getTransactionFailure() != null) {
+                SQLException failure = this.proxiedConnection.getTransactionFailure();
+                XAConnectionImpl.this.notifyListener(failure);
+                throw failure;
+            }
             XAConnectionImpl.this.notifyListener(null);
         }
     }
@@ -129,7 +134,7 @@ public class XAConnectionImpl implements XAConnection, XAResource {
         if (isClosed) {
             throw new SQLException(JDBCPlugin.Util.getString("MMXAConnection.connection_is_closed"));
         }
-
+        connection.checkConnection();
         return connection;
     }
 
@@ -152,7 +157,7 @@ public class XAConnectionImpl implements XAConnection, XAResource {
     }
 
     public void close() throws SQLException {
-        if (connection != null && !connection.isClosed()) {
+        if (connection != null) {
             connection.close();
         }
         isClosed = true;
