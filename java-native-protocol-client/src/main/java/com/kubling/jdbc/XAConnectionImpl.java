@@ -58,6 +58,9 @@ public class XAConnectionImpl implements XAConnection, XAResource {
             InvocationHandler {
 
         private final ConnectionImpl proxiedConnection;
+        private volatile boolean closed;
+        private boolean cleanupComplete;
+        private boolean notified;
 
         CloseInterceptor(ConnectionImpl connection) {
             this.proxiedConnection = connection;
@@ -69,6 +72,15 @@ public class XAConnectionImpl implements XAConnection, XAResource {
             if ("close".equals(method.getName())) {
                 close();
                 return null;
+            }
+            if ("isClosed".equals(method.getName())) {
+                return closed || proxiedConnection.isClosed();
+            }
+            if (closed && "isValid".equals(method.getName())) {
+                return false;
+            }
+            if (closed && method.getDeclaringClass() != Object.class) {
+                throw new SQLException(JDBCPlugin.Util.getString("MMConnection.Cant_use_closed_connection"));
             }
 
             try {
@@ -98,13 +110,37 @@ public class XAConnectionImpl implements XAConnection, XAResource {
         }
 
         void close() throws SQLException {
+            synchronized (this) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+            }
             this.proxiedConnection.recycleConnection();
-            if (this.proxiedConnection.getTransactionFailure() != null) {
-                SQLException failure = this.proxiedConnection.getTransactionFailure();
-                XAConnectionImpl.this.notifyListener(failure);
+            SQLException failure = this.proxiedConnection.getTransactionFailure();
+            synchronized (this) {
+                cleanupComplete = true;
+            }
+            notifyClosedConnection();
+            if (failure != null) {
                 throw failure;
             }
-            XAConnectionImpl.this.notifyListener(null);
+        }
+
+        void notifyClosedConnection() {
+            SQLException failure;
+            synchronized (this) {
+                if (!cleanupComplete || notified) {
+                    return;
+                }
+                failure = proxiedConnection.getTransactionFailure();
+                // A logical close cannot return a physical connection still owned by an XA branch to the pool.
+                if (failure == null && (proxiedConnection.isClosed() || proxiedConnection.hasPendingXaBranches())) {
+                    return;
+                }
+                notified = true;
+            }
+            XAConnectionImpl.this.notifyListener(failure);
         }
     }
 
@@ -113,7 +149,7 @@ public class XAConnectionImpl implements XAConnection, XAResource {
     private int timeOut;
     private Set<ConnectionEventListener> listeners;
     private final ConnectionImpl connection;
-    private CloseInterceptor handler;
+    private volatile CloseInterceptor handler;
     private boolean isClosed;
 
     public XAConnectionImpl(ConnectionImpl conn) {
@@ -124,6 +160,9 @@ public class XAConnectionImpl implements XAConnection, XAResource {
         ConnectionImpl conn = getConnectionImpl();
         if (handler != null) {
             handler.close();
+            if (conn.hasPendingXaBranches()) {
+                throw new SQLException(JDBCPlugin.Util.getString("MMXAConnection.pending_xa"));
+            }
         }
         handler = new CloseInterceptor(conn);
         return (Connection) Proxy
@@ -181,6 +220,13 @@ public class XAConnectionImpl implements XAConnection, XAResource {
         }
     }
 
+    private void notifyClosedConnection() {
+        CloseInterceptor current = handler;
+        if (current != null) {
+            current.notifyClosedConnection();
+        }
+    }
+
     public void addStatementEventListener(StatementEventListener arg0) {
     }
 
@@ -194,6 +240,8 @@ public class XAConnectionImpl implements XAConnection, XAResource {
         } catch (SQLException e) {
             String logMsg = JDBCPlugin.Util.getString("MMXAResource.FailedCommitTXN", xid, onePhase ? "true" : "false");
             throw handleError(e, logMsg);
+        } finally {
+            notifyClosedConnection();
         }
     }
 
@@ -235,6 +283,8 @@ public class XAConnectionImpl implements XAConnection, XAResource {
         } catch (SQLException e) {
             String logMsg = JDBCPlugin.Util.getString("MMXAResource.FailedForgetTXN", xid);
             throw handleError(e, logMsg);
+        } finally {
+            notifyClosedConnection();
         }
     }
 
@@ -263,6 +313,8 @@ public class XAConnectionImpl implements XAConnection, XAResource {
         } catch (SQLException e) {
             String logMsg = JDBCPlugin.Util.getString("MMXAResource.FailedPrepareTXN", xid);
             throw handleError(e, logMsg);
+        } finally {
+            notifyClosedConnection();
         }
     }
 
@@ -285,6 +337,8 @@ public class XAConnectionImpl implements XAConnection, XAResource {
         } catch (SQLException e) {
             String logMsg = JDBCPlugin.Util.getString("MMXAResource.FailedRollbackTXN", xid);
             throw handleError(e, logMsg);
+        } finally {
+            notifyClosedConnection();
         }
     }
 

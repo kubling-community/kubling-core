@@ -839,11 +839,18 @@ public class ConnectionImpl extends WrapperImpl implements KublingConnection {
         }
         boolean unresolved;
         synchronized (transactionLock) {
-            unresolved = !xaBranches.isEmpty() || pendingTransaction != null;
+            // Confirmed XA branches remain owned by the transaction manager, even after logical close.
+            // Only an outstanding operation has an unconfirmed outcome.
+            unresolved = pendingTransaction != null;
         }
         if (unresolved) {
-            // Detached/prepared branches belong to the transaction manager; do not roll them back here.
             invalidateTransaction(new SQLException(JDBCPlugin.Util.getString("MMConnection.Transaction_uncertain")));
+        }
+    }
+
+    boolean hasPendingXaBranches() {
+        synchronized (transactionLock) {
+            return !xaBranches.isEmpty();
         }
     }
 

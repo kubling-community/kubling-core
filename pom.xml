@@ -6,7 +6,7 @@
 
     <groupId>com.kubling</groupId>
     <artifactId>kubling-core-parent</artifactId>
-    <version>26.7</version>
+    <version>26.7.1</version>
     <name>Kubling Core</name>
     <packaging>pom</packaging>
 

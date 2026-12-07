@@ -16,21 +16,26 @@ package com.kubling.jdbc;
 import com.kubling.client.RequestMessage;
 import com.kubling.client.ResultsMessage;
 import com.kubling.client.TransactionCapabilities;
+import com.kubling.client.util.ExceptionUtil;
 import com.kubling.client.util.ResultsFuture;
 import com.kubling.client.xa.XATransactionException;
 import com.kubling.client.xa.XidImpl;
+import com.kubling.core.KublingProcessingException;
 import com.kubling.net.CommunicationException;
 import com.kubling.net.KublingURL;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.mockito.ArgumentCaptor;
 
+import javax.sql.ConnectionEvent;
 import javax.sql.ConnectionEventListener;
 import javax.transaction.xa.XAException;
 import javax.transaction.xa.XAResource;
+import javax.transaction.xa.Xid;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Properties;
 import java.util.Set;
@@ -40,6 +45,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.kubling.jdbc.TestTransactionIsolation.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -627,37 +633,413 @@ public class TestTransactionLifecycle {
     }
 
     @Test
-    public void testPoolRejectsUncertainAndDetachedXaConnections() throws Exception {
-        for (boolean prepared : new boolean[]{false, true}) {
+    public void testPreparedXaCanCloseLogically() throws Exception {
+        try (Peer peer = new Peer(supported())) {
+            XAConnectionImpl pool = new XAConnectionImpl(peer.connection);
+            ConnectionEventListener events = mock(ConnectionEventListener.class);
+            pool.addConnectionEventListener(events);
+            Connection logical = pool.getConnection();
+            pool.start(xid(1), XAResource.TMNOFLAGS);
+            pool.end(xid(1), XAResource.TMSUCCESS);
+            assertEquals(XAResource.XA_OK, pool.prepare(xid(1)));
+
+            assertDoesNotThrow(logical::close);
+            verify(peer.dqp, never()).rollback(any());
+            verify(peer.dqp, never()).rollback();
+            verify(peer.server, never()).abort();
+            assertNull(peer.connection.getTransactionFailure());
+            assertTrue(logical.isClosed());
+            assertFalse(logical.isValid(0));
+            assertFalse(peer.connection.isClosed());
+            assertThrows(SQLException.class, logical::createStatement);
+            assertThrows(SQLException.class, pool::getConnection);
+            assertDoesNotThrow(logical::close);
+            verify(events, never()).connectionClosed(any());
+            verify(events, never()).connectionErrorOccurred(any());
+        }
+    }
+
+    @Test
+    public void testPreparedXaSurvivesLogicalAndPhysicalCloseForRecovery() throws Exception {
+        for (boolean commit : new boolean[]{true, false}) {
+            for (TransactionCapabilities descriptor : new TransactionCapabilities[]{null, supported()}) {
+                // Simulated resource manager: prepared branches belong to the RM, not either client session.
+                Set<XidImpl> prepared = new HashSet<>();
+                XidImpl xid = xid(1);
+                try (Peer original = new Peer(descriptor)) {
+                    attachPreparedStore(original, prepared);
+                    XAConnectionImpl xa = new XAConnectionImpl(original.connection);
+                    ConnectionEventListener events = mock(ConnectionEventListener.class);
+                    xa.addConnectionEventListener(events);
+                    Connection logical = xa.getConnection();
+                    xa.start(xid, XAResource.TMNOFLAGS);
+                    xa.end(xid, XAResource.TMSUCCESS);
+                    assertEquals(XAResource.XA_OK, xa.prepare(xid));
+                    assertEquals(Set.of(xid), prepared);
+
+                    assertDoesNotThrow(logical::close);
+                    assertThrows(SQLException.class, xa::getConnection);
+                    assertDoesNotThrow(xa::close);
+                    assertDoesNotThrow(xa::close);
+                    assertEquals(Set.of(xid), prepared);
+                    assertThrows(SQLException.class, xa::getConnection);
+                    verify(original.server).close();
+                    verify(original.server, never()).abort();
+                    verify(original.dqp, never()).commit(any(), anyBoolean());
+                    verify(original.dqp, never()).rollback(any());
+                    verify(original.dqp, never()).rollback();
+                    verify(original.dqp, never()).forget(any());
+                    verifyNoInteractions(events);
+                }
+
+                try (Peer recovery = new Peer(descriptor)) {
+                    attachPreparedStore(recovery, prepared);
+                    XAConnectionImpl xa = new XAConnectionImpl(recovery.connection);
+                    Connection logical = xa.getConnection();
+                    assertArrayEquals(new Xid[]{xid}, xa.recover(XAResource.TMSTARTRSCAN));
+                    assertArrayEquals(new Xid[0], xa.recover(XAResource.TMENDRSCAN));
+                    if (commit) {
+                        xa.commit(xid, false);
+                        verify(recovery.dqp).commit(xid, false);
+                        verify(recovery.dqp, never()).rollback(any());
+                    } else {
+                        xa.rollback(xid);
+                        verify(recovery.dqp).rollback(xid);
+                        verify(recovery.dqp, never()).commit(any(), anyBoolean());
+                    }
+                    assertTrue(prepared.isEmpty());
+                    assertArrayEquals(new Xid[0], xa.recover(XAResource.TMSTARTRSCAN));
+                    assertArrayEquals(new Xid[0], xa.recover(XAResource.TMENDRSCAN));
+                    logical.close();
+                    xa.close();
+                    verify(recovery.server, never()).abort();
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testPreparedXaReturnsToPoolOnlyAfterResolution() throws Exception {
+        for (boolean commit : new boolean[]{true, false}) {
             try (Peer peer = new Peer(supported())) {
                 XAConnectionImpl pool = new XAConnectionImpl(peer.connection);
                 ConnectionEventListener events = mock(ConnectionEventListener.class);
                 pool.addConnectionEventListener(events);
                 Connection logical = pool.getConnection();
-                if (prepared) {
-                    pool.start(xid(1), XAResource.TMNOFLAGS);
-                    pool.end(xid(1), XAResource.TMSUCCESS);
-                    pool.prepare(xid(1));
-                } else {
-                    peer.connection.startLocalTransaction();
-                    ResultsFuture<Void> rollback = new ResultsFuture<>();
-                    rollback.getResultsReceiver().exceptionOccurred(new CommunicationException("rollback lost"));
-                    doReturn(rollback).when(peer.dqp).rollback();
-                }
-                assertThrows(SQLException.class, logical::close);
-                verify(events).connectionErrorOccurred(any());
-                verify(events, never()).connectionClosed(any());
-                assertTrue(peer.connection.isClosed());
+                pool.start(xid(1), XAResource.TMNOFLAGS);
+                pool.end(xid(1), XAResource.TMSUCCESS);
+                assertEquals(XAResource.XA_OK, pool.prepare(xid(1)));
+                logical.close();
+                verifyNoInteractions(events);
                 assertThrows(SQLException.class, pool::getConnection);
-                verify(peer.server).abort();
-                if (prepared) {
-                    verify(peer.dqp, never()).rollback(any());
-                    verify(peer.dqp, never()).rollback();
+                if (commit) {
+                    pool.commit(xid(1), false);
+                } else {
+                    pool.rollback(xid(1));
                 }
+                ArgumentCaptor<ConnectionEvent> event = ArgumentCaptor.forClass(ConnectionEvent.class);
+                verify(events).connectionClosed(event.capture());
+                assertSame(pool, event.getValue().getSource());
+                assertNull(event.getValue().getSQLException());
+                logical.close();
+                Connection next = pool.getConnection();
+                assertNotSame(logical, next);
+                assertFalse(next.isClosed());
+                assertTrue(next.createStatement().execute("select 1"));
+                next.close();
+                verify(events, times(2)).connectionClosed(any());
+                verify(events, never()).connectionErrorOccurred(any());
+                verify(peer.server, never()).abort();
+                assertThrows(SQLException.class, logical::createStatement);
                 pool.close();
                 verify(peer.server).close();
             }
         }
+    }
+
+    @Test
+    public void testPoolCanBorrowFromDeferredCloseCallback() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (Peer peer = new Peer(supported())) {
+            XAConnectionImpl pool = new XAConnectionImpl(peer.connection);
+            ConnectionEventListener events = mock(ConnectionEventListener.class);
+            AtomicReference<Connection> borrowed = new AtomicReference<>();
+            doAnswer(invocation -> {
+                borrowed.set(executor.submit(pool::getConnection).get(1, TimeUnit.SECONDS));
+                return null;
+            }).when(events).connectionClosed(any());
+            pool.addConnectionEventListener(events);
+            Connection logical = pool.getConnection();
+            pool.start(xid(1), XAResource.TMNOFLAGS);
+            pool.end(xid(1), XAResource.TMSUCCESS);
+            pool.prepare(xid(1));
+            logical.close();
+            verifyNoInteractions(events);
+
+            pool.commit(xid(1), false);
+            verify(events).connectionClosed(any());
+            verify(events, never()).connectionErrorOccurred(any());
+            assertNotNull(borrowed.get());
+            assertFalse(borrowed.get().isClosed());
+            assertTrue(logical.isClosed());
+            pool.close();
+        } finally {
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(2, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    public void testReadOnlyXaReturnsToPoolWithoutPendingBranch() throws Exception {
+        for (boolean closeBeforePrepare : new boolean[]{false, true}) {
+            try (Peer peer = new Peer(supported())) {
+                XAConnectionImpl pool = new XAConnectionImpl(peer.connection);
+                ConnectionEventListener events = mock(ConnectionEventListener.class);
+                pool.addConnectionEventListener(events);
+                Connection logical = pool.getConnection();
+                pool.start(xid(1), XAResource.TMNOFLAGS);
+                pool.end(xid(1), XAResource.TMSUCCESS);
+                if (closeBeforePrepare) {
+                    logical.close();
+                    verifyNoInteractions(events);
+                    assertThrows(SQLException.class, pool::getConnection);
+                }
+                when(peer.dqp.prepare(any())).thenReturn(completed(XAResource.XA_RDONLY));
+                assertEquals(XAResource.XA_RDONLY, pool.prepare(xid(1)));
+                logical.close();
+                verify(events).connectionClosed(any());
+                Connection next = pool.getConnection();
+                assertFalse(next.isClosed());
+                next.close();
+                verify(events, times(2)).connectionClosed(any());
+                verify(events, never()).connectionErrorOccurred(any());
+                verify(peer.dqp, never()).rollback(any());
+                verify(peer.dqp, never()).rollback();
+                verify(peer.server, never()).abort();
+                pool.close();
+            }
+        }
+    }
+
+    @Test
+    public void testAllDetachedBranchesMustCompleteBeforePoolReturn() throws Exception {
+        for (int endFlag : new int[]{XAResource.TMSUCCESS, XAResource.TMSUSPEND}) {
+            try (Peer peer = new Peer(supported())) {
+                XAConnectionImpl pool = new XAConnectionImpl(peer.connection);
+                ConnectionEventListener events = mock(ConnectionEventListener.class);
+                pool.addConnectionEventListener(events);
+                Connection logical = pool.getConnection();
+                pool.start(xid(1), XAResource.TMNOFLAGS);
+                pool.end(xid(1), XAResource.TMSUCCESS);
+                pool.prepare(xid(1));
+                pool.start(xid(2), XAResource.TMNOFLAGS);
+                pool.end(xid(2), endFlag);
+                logical.close();
+                pool.commit(xid(1), false);
+                assertThrows(SQLException.class, pool::getConnection);
+                verifyNoInteractions(events);
+                pool.rollback(xid(2));
+                verify(events).connectionClosed(any());
+                verify(events, never()).connectionErrorOccurred(any());
+                verify(peer.server, never()).abort();
+                assertDoesNotThrow(pool::getConnection);
+                pool.close();
+            }
+        }
+    }
+
+    @Test
+    public void testXaCommunicationFailuresStillInvalidatePool() throws Exception {
+        for (String operation : new String[]{"prepare", "commit", "rollback"}) {
+            for (boolean immediate : new boolean[]{true, false}) {
+                for (boolean closeBeforeFailure : new boolean[]{false, true}) {
+                    try (Peer peer = new Peer(supported())) {
+                        XAConnectionImpl pool = new XAConnectionImpl(peer.connection);
+                        ConnectionEventListener events = mock(ConnectionEventListener.class);
+                        pool.addConnectionEventListener(events);
+                        Connection logical = pool.getConnection();
+                        pool.start(xid(1), XAResource.TMNOFLAGS);
+                        pool.end(xid(1), XAResource.TMSUCCESS);
+                        if (!"prepare".equals(operation)) {
+                            assertEquals(XAResource.XA_OK, pool.prepare(xid(1)));
+                        }
+                        if (closeBeforeFailure) {
+                            logical.close();
+                            verifyNoInteractions(events);
+                        }
+                        CommunicationException lost = new CommunicationException("lost " + operation + " reply");
+                        if (immediate) {
+                            XATransactionException failure = new XATransactionException(lost);
+                            switch (operation) {
+                                case "prepare" -> doThrow(failure).when(peer.dqp).prepare(any());
+                                case "commit" -> doThrow(failure).when(peer.dqp).commit(any(), anyBoolean());
+                                default -> doThrow(failure).when(peer.dqp).rollback(any());
+                            }
+                        } else {
+                            ResultsFuture<Object> failure = new ResultsFuture<>();
+                            failure.getResultsReceiver().exceptionOccurred(lost);
+                            switch (operation) {
+                                case "prepare" -> doReturn(failure).when(peer.dqp).prepare(any());
+                                case "commit" -> doReturn(failure).when(peer.dqp).commit(any(), anyBoolean());
+                                default -> doReturn(failure).when(peer.dqp).rollback(any());
+                            }
+                        }
+                        assertThrows(XAException.class, () -> {
+                            switch (operation) {
+                                case "prepare" -> pool.prepare(xid(1));
+                                case "commit" -> pool.commit(xid(1), false);
+                                default -> pool.rollback(xid(1));
+                            }
+                        });
+                        SQLException failure = peer.connection.getTransactionFailure();
+                        assertNotNull(failure);
+                        assertTrue(peer.connection.isClosed());
+                        assertFalse(peer.connection.isValid(0));
+                        verify(peer.server).abort();
+                        if (closeBeforeFailure) {
+                            assertDoesNotThrow(logical::close);
+                        } else {
+                            assertSame(failure, assertThrows(SQLException.class, logical::close));
+                        }
+                        ArgumentCaptor<ConnectionEvent> event = ArgumentCaptor.forClass(ConnectionEvent.class);
+                        verify(events).connectionErrorOccurred(event.capture());
+                        assertSame(pool, event.getValue().getSource());
+                        assertSame(failure, event.getValue().getSQLException());
+                        verify(events, never()).connectionClosed(any());
+                        assertThrows(SQLException.class, pool::getConnection);
+                        assertThrows(SQLException.class, logical::createStatement);
+                        verify(peer.dqp, never()).rollback();
+                        pool.close();
+                        verify(peer.server).close();
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testClosingDuringPrepareStillInvalidatesUnconfirmedOutcome() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (Peer peer = new Peer(supported())) {
+            XAConnectionImpl pool = new XAConnectionImpl(peer.connection);
+            ConnectionEventListener events = mock(ConnectionEventListener.class);
+            pool.addConnectionEventListener(events);
+            Connection logical = pool.getConnection();
+            pool.start(xid(1), XAResource.TMNOFLAGS);
+            pool.end(xid(1), XAResource.TMSUCCESS);
+            ResultsFuture<Integer> prepare = new ResultsFuture<>();
+            CountDownLatch sent = new CountDownLatch(1);
+            doAnswer(invocation -> { sent.countDown(); return prepare; }).when(peer.dqp).prepare(any());
+            var preparing = executor.submit(() -> assertThrows(XAException.class, () -> pool.prepare(xid(1))));
+            assertTrue(sent.await(1, TimeUnit.SECONDS));
+
+            assertThrows(SQLException.class, logical::close);
+            // Release the simulated reader with a late reply; success must not revive the connection.
+            prepare.getResultsReceiver().receiveResults(XAResource.XA_OK);
+            assertNotNull(preparing.get(1, TimeUnit.SECONDS));
+            assertTrue(peer.connection.isClosed());
+            assertThrows(SQLException.class, pool::getConnection);
+            verify(events).connectionErrorOccurred(any());
+            verify(events, never()).connectionClosed(any());
+            verify(peer.dqp, never()).rollback(any());
+            verify(peer.server).abort();
+            pool.close();
+        } finally {
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(2, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    public void testConfirmedXaRollbackAfterLogicalCloseReturnsToPool() throws Exception {
+        try (Peer peer = new Peer(supported())) {
+            XAConnectionImpl pool = new XAConnectionImpl(peer.connection);
+            ConnectionEventListener events = mock(ConnectionEventListener.class);
+            pool.addConnectionEventListener(events);
+            Connection logical = pool.getConnection();
+            pool.start(xid(1), XAResource.TMNOFLAGS);
+            pool.end(xid(1), XAResource.TMSUCCESS);
+            logical.close();
+            verifyNoInteractions(events);
+            XATransactionException rolledBack = new XATransactionException(new XAException(XAException.XA_RBROLLBACK));
+            doThrow(rolledBack).when(peer.dqp).prepare(any());
+
+            XAException failure = assertThrows(XAException.class, () -> pool.prepare(xid(1)));
+            assertEquals(XAException.XA_RBROLLBACK, failure.errorCode);
+            verify(events).connectionClosed(any());
+            verify(events, never()).connectionErrorOccurred(any());
+            assertFalse(peer.connection.isClosed());
+            assertDoesNotThrow(pool::getConnection);
+            verify(peer.server, never()).abort();
+            pool.close();
+        }
+    }
+
+    @Test
+    public void testStatementCleanupFailureStillInvalidatesPreparedConnection() throws Exception {
+        try (Peer peer = new Peer(supported())) {
+            XAConnectionImpl pool = new XAConnectionImpl(peer.connection);
+            ConnectionEventListener events = mock(ConnectionEventListener.class);
+            pool.addConnectionEventListener(events);
+            Connection logical = pool.getConnection();
+            pool.start(xid(1), XAResource.TMNOFLAGS);
+            logical.createStatement().execute("select 1");
+            pool.end(xid(1), XAResource.TMSUCCESS);
+            pool.prepare(xid(1));
+            KublingProcessingException cleanup = new KublingProcessingException("statement cleanup failed");
+            doThrow(cleanup).when(peer.dqp).closeRequest(anyLong());
+            SQLException failure = assertThrows(SQLException.class, logical::close);
+            assertSame(cleanup, ExceptionUtil.getExceptionOfType(failure, KublingProcessingException.class));
+            assertSame(peer.connection.getTransactionFailure(), failure);
+            verify(events).connectionErrorOccurred(any());
+            verify(events, never()).connectionClosed(any());
+            verify(peer.dqp, never()).rollback(any());
+            verify(peer.dqp, never()).rollback();
+            verify(peer.server).abort();
+            assertThrows(SQLException.class, pool::getConnection);
+            pool.close();
+        }
+    }
+
+    @Test
+    public void testPoolRejectsUncertainConnections() throws Exception {
+        try (Peer peer = new Peer(supported())) {
+            XAConnectionImpl pool = new XAConnectionImpl(peer.connection);
+            ConnectionEventListener events = mock(ConnectionEventListener.class);
+            pool.addConnectionEventListener(events);
+            Connection logical = pool.getConnection();
+            peer.connection.startLocalTransaction();
+            ResultsFuture<Void> rollback = new ResultsFuture<>();
+            rollback.getResultsReceiver().exceptionOccurred(new CommunicationException("rollback lost"));
+            doReturn(rollback).when(peer.dqp).rollback();
+            assertThrows(SQLException.class, logical::close);
+            verify(events).connectionErrorOccurred(any());
+            verify(events, never()).connectionClosed(any());
+            assertTrue(peer.connection.isClosed());
+            assertThrows(SQLException.class, pool::getConnection);
+            verify(peer.server).abort();
+            pool.close();
+            verify(peer.server).close();
+        }
+    }
+
+    private static void attachPreparedStore(Peer peer, Set<XidImpl> prepared) throws Exception {
+        when(peer.dqp.prepare(any())).thenAnswer(invocation -> {
+            prepared.add(new XidImpl(invocation.getArgument(0, XidImpl.class)));
+            return completed(XAResource.XA_OK);
+        });
+        when(peer.dqp.recover(anyInt())).thenAnswer(invocation -> completed(
+                (invocation.getArgument(0, Integer.class) & XAResource.TMSTARTRSCAN) != 0
+                        ? prepared.toArray(Xid[]::new) : new Xid[0]));
+        doAnswer(invocation -> {
+            assertFalse(invocation.getArgument(1, Boolean.class));
+            assertTrue(prepared.remove(invocation.getArgument(0)));
+            return ResultsFuture.NULL_FUTURE;
+        }).when(peer.dqp).commit(any(), anyBoolean());
+        doAnswer(invocation -> {
+            assertTrue(prepared.remove(invocation.getArgument(0)));
+            return ResultsFuture.NULL_FUTURE;
+        }).when(peer.dqp).rollback(any());
     }
 
     @Test

@@ -53,7 +53,9 @@ public class TestXAConnection {
         xaConn.getConnectionImpl().getServerConnection();
 
         assertTrue(stmt.isClosed());
-        assertTrue(conn.getAutoCommit());
+        assertTrue(conn.isClosed());
+        assertTrue(mmConn.getAutoCommit());
+        assertThrows(SQLException.class, conn::createStatement);
 
         conn = xaConn.getConnection();
         stmt = (StatementImpl) conn.createStatement();
@@ -62,7 +64,9 @@ public class TestXAConnection {
         conn.close();
 
         assertTrue(stmt.isClosed());
-        assertTrue(conn.getAutoCommit());
+        assertTrue(conn.isClosed());
+        assertTrue(mmConn.getAutoCommit());
+        assertThrows(SQLException.class, conn::createStatement);
     }
 
     @Test
