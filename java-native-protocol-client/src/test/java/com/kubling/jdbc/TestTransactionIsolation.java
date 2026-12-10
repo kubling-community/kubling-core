@@ -96,13 +96,57 @@ public class TestTransactionIsolation {
                 assertEquals(2, peer.connection.getTransactionIsolation());
             }
             for (int level : new int[]{1, 4, 8}) {
-                assertThrows(SQLFeatureNotSupportedException.class,
+                SQLFeatureNotSupportedException failure = assertThrows(SQLFeatureNotSupportedException.class,
                         () -> peer.connection.setTransactionIsolation(level));
+                assertEquals("0A000", failure.getSQLState());
                 assertEquals(2, peer.connection.getTransactionIsolation());
+                assertTrue(peer.connection.getAutoCommit());
+                assertFalse(peer.connection.isInLocalTxn());
             }
             peer.connection.close();
             assertThrows(SQLException.class, () -> peer.connection.setTransactionIsolation(2));
             verifyNoInteractions(peer.dqp);
+        }
+    }
+
+    @Test
+    public void testReadCommittedOnlyRejectsAutoCommitTxnOffBeforeDispatch() throws Exception {
+        for (boolean connectionOption : new boolean[]{false, true}) {
+            Properties properties = new Properties();
+            if (connectionOption) {
+                properties.setProperty(ExecutionProperties.PROP_TXN_AUTO_WRAP, RequestMessage.TXN_WRAP_OFF);
+            }
+            try (Peer peer = new Peer(new TransactionCapabilities(true, Set.of(2), 2, "read-committed"), properties)) {
+                try (StatementImpl statement = peer.connection.createStatement()) {
+                    if (!connectionOption) {
+                        statement.setExecutionProperty(
+                                ExecutionProperties.PROP_TXN_AUTO_WRAP, RequestMessage.TXN_WRAP_OFF);
+                    }
+                    SQLFeatureNotSupportedException failure = assertThrows(SQLFeatureNotSupportedException.class,
+                            () -> statement.execute("select 1"));
+                    assertEquals("0A000", failure.getSQLState());
+                    assertEquals(2, peer.connection.getTransactionIsolation());
+                    assertTrue(peer.connection.getAutoCommit());
+                    assertFalse(peer.connection.isInLocalTxn());
+                }
+                verifyNoInteractions(peer.dqp);
+            }
+        }
+    }
+
+    @Test
+    public void testLegacyAutoCommitTxnOffStillDispatches() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(ExecutionProperties.PROP_TXN_AUTO_WRAP, RequestMessage.TXN_WRAP_OFF);
+        try (Peer peer = new Peer(null, properties); StatementImpl statement = peer.connection.createStatement()) {
+            assertTrue(statement.execute("select 1"));
+            ArgumentCaptor<RequestMessage> request = ArgumentCaptor.forClass(RequestMessage.class);
+            verify(peer.dqp).executeRequest(anyLong(), request.capture());
+            assertEquals(RequestMessage.TXN_WRAP_OFF, request.getValue().getTxnAutoWrapMode());
+            assertEquals(2, peer.connection.getTransactionIsolation());
+            assertTrue(peer.connection.getAutoCommit());
+            assertFalse(peer.connection.isInLocalTxn());
+            verify(peer.dqp, never()).begin();
         }
     }
 

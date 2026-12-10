@@ -1249,7 +1249,8 @@ public class ConnectionImpl extends WrapperImpl implements KublingConnection {
 
     private SQLFeatureNotSupportedException unsupportedTransaction(String operation) {
         return new SQLFeatureNotSupportedException(JDBCPlugin.Util.getString(
-                "MMConnection.Transaction_not_supported", operation), readOnlySnapshotRequired ? "0A000" : null);
+                "MMConnection.Transaction_not_supported", operation),
+                transactionCapabilities.isPresent() || readOnlySnapshotRequired ? "0A000" : null);
     }
 
     private void checkTransactionIdle(String operation) throws KublingSQLException {
