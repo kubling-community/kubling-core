@@ -123,7 +123,7 @@ public class KublingSQLException extends SQLException {
         String sqlState = null;
         int errorCode = 0;
         SQLException se = ExceptionUtil.getExceptionOfType(exception, SQLException.class);
-        if (se != null && se.getSQLState() != null) {
+        if (se != null) {
             sqlState = se.getSQLState();
             errorCode = se.getErrorCode();
         }

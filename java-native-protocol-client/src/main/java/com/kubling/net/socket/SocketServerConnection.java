@@ -23,6 +23,8 @@
 package com.kubling.net.socket;
 
 import com.kubling.client.TransactionCapabilities;
+import com.kubling.client.TransactionScopeCapabilities;
+import com.kubling.client.ReadOnlySnapshotCapabilities;
 import com.kubling.client.security.ILogon;
 import com.kubling.client.security.InvalidSessionException;
 import com.kubling.client.security.LogonException;
@@ -67,6 +69,12 @@ public class SocketServerConnection implements ServerConnection {
     private LogonResult logonResult;
     private volatile Optional<TransactionCapabilities> transactionCapabilities = Optional.empty();
     private volatile TransactionCapabilities requiredTransactionCapabilities;
+    private volatile Optional<TransactionScopeCapabilities> scopeCapabilities = Optional.empty();
+    private volatile TransactionScopeCapabilities requiredScopeCapabilities;
+    private final String requestedScope;
+    private volatile Optional<ReadOnlySnapshotCapabilities> snapshotCapabilities = Optional.empty();
+    private volatile ReadOnlySnapshotCapabilities requiredSnapshotCapabilities;
+    private final boolean readOnlySnapshotRequired;
     private final ILogon logon;
     private boolean closed;
     private boolean failOver;
@@ -81,6 +89,12 @@ public class SocketServerConnection implements ServerConnection {
         this.connectionFactory = connectionFactory;
         this.serverDiscovery = serverDiscovery;
         this.connProps = connProps;
+        try {
+            this.readOnlySnapshotRequired = ReadOnlySnapshotCapabilities.isRequired(connProps);
+            this.requestedScope = TransactionScopeCapabilities.requestedId(connProps);
+        } catch (IllegalArgumentException e) {
+            throw new ConnectionException(new java.sql.SQLException(e.getMessage(), "HY024", e));
+        }
         this.secure = secure;
         //ILogon that is allowed to failover
         this.logon = this.getService(ILogon.class);
@@ -101,7 +115,8 @@ public class SocketServerConnection implements ServerConnection {
         if (this.serverInstance != null && (!failOver || this.serverInstance.isOpen())) {
             return this.serverInstance;
         }
-        if (requiredTransactionCapabilities != null) {
+        if (requiredTransactionCapabilities != null || requiredSnapshotCapabilities != null
+                || requiredScopeCapabilities != null) {
             abort();
             throw new CommunicationException(JDBCPlugin.Util.getString(
                     "SocketServerConnection.transaction_capabilities_reconnect"));
@@ -151,7 +166,11 @@ public class SocketServerConnection implements ServerConnection {
 
         updateConnectionProperties(connProps, instance.getLocalAddress(), true, this.connectionFactory);
 
-        LogonResult newResult = newLogon.logon(TransactionCapabilities.offer(connProps));
+        Properties offer = TransactionCapabilities.offer(connProps);
+        offer.setProperty(ReadOnlySnapshotCapabilities.PROPERTY,
+                readOnlySnapshotRequired ? ReadOnlySnapshotCapabilities.REQUIRED : ReadOnlySnapshotCapabilities.OFF);
+        LogonResult newResult = newLogon.logon(TransactionScopeCapabilities.offer(
+                ReadOnlySnapshotCapabilities.offer(offer), requestedScope));
 
         AuthenticationType type = (AuthenticationType) newResult.getProperty(ILogon.AUTH_TYPE);
 
@@ -161,8 +180,16 @@ public class SocketServerConnection implements ServerConnection {
         }
 
         Optional<TransactionCapabilities> capabilities;
+        Optional<ReadOnlySnapshotCapabilities> snapshots;
+        Optional<TransactionScopeCapabilities> scopes;
         try {
             capabilities = TransactionCapabilities.parse(newResult);
+            snapshots = ReadOnlySnapshotCapabilities.parse(newResult);
+            scopes = TransactionScopeCapabilities.parse(newResult);
+            if (scopes.isPresent() && (newResult.getSessionToken() == null || newResult.getSessionID() == null
+                    || newResult.getSessionID().isBlank())) {
+                throw new IllegalArgumentException("The accepted transaction scope has no server session.");
+            }
         } catch (IllegalArgumentException e) {
             abort();
             throw new CommunicationException(e, JDBCPlugin.Util.getString(
@@ -174,12 +201,35 @@ public class SocketServerConnection implements ServerConnection {
             throw new CommunicationException(JDBCPlugin.Util.getString(
                     "SocketServerConnection.transaction_capabilities_changed"));
         }
+        if (requiredSnapshotCapabilities != null
+                && snapshots.filter(requiredSnapshotCapabilities::equals).isEmpty()) {
+            abort();
+            throw new CommunicationException(JDBCPlugin.Util.getString(
+                    "SocketServerConnection.snapshot_capabilities_changed"));
+        }
+        if (requiredScopeCapabilities != null && scopes.filter(requiredScopeCapabilities::equals).isEmpty()) {
+            abort();
+            throw new CommunicationException(JDBCPlugin.Util.getString(
+                    "SocketServerConnection.transaction_scope_changed"));
+        }
+        try {
+            ReadOnlySnapshotCapabilities.requireAcceptance(readOnlySnapshotRequired, snapshots);
+            TransactionScopeCapabilities.requireAcceptance(requestedScope, scopes);
+        } catch (java.sql.SQLException e) {
+            abort();
+            throw new KublingComponentException(e);
+        }
 
         capabilities.ifPresent(value -> this.requiredTransactionCapabilities = value);
+        scopes.ifPresent(value -> this.requiredScopeCapabilities = value);
+        snapshots.filter(ReadOnlySnapshotCapabilities::isAccepted)
+                .ifPresent(value -> this.requiredSnapshotCapabilities = value);
         logoff();
 
         this.logonResult = newResult;
         this.transactionCapabilities = capabilities;
+        this.snapshotCapabilities = snapshots;
+        this.scopeCapabilities = scopes;
     }
 
     public static void updateConnectionProperties(
@@ -280,10 +330,31 @@ public class SocketServerConnection implements ServerConnection {
                     public Object invoke(Object proxy, Method method, Object[] args)
                             throws Throwable {
                         try {
-                            return super.invoke(proxy, method, args);
+                            Object result = super.invoke(proxy, method, args);
+                            if ((requiredSnapshotCapabilities != null || requiredScopeCapabilities != null)
+                                    && result instanceof ResultsFuture<?> future) {
+                                future.addCompletionListener(completed -> {
+                                    try {
+                                        Object value = completed.get();
+                                        if (scopeCapabilities.isPresent()
+                                                && value instanceof com.kubling.client.ResultsMessage message
+                                                && isScopeSessionFailure(message.getException())) {
+                                            SocketServerConnection.this.abort();
+                                        }
+                                    } catch (Exception e) {
+                                        if ((snapshotCapabilities.isPresent() || scopeCapabilities.isPresent())
+                                                && isScopeSessionFailure(e)) {
+                                            SocketServerConnection.this.abort();
+                                        }
+                                    }
+                                });
+                            }
+                            return result;
                         } catch (Exception e) {
-                            if (ExceptionUtil.getExceptionOfType(e, InvalidSessionException.class) != null) {
-                                if (requiredTransactionCapabilities != null) {
+                            if (ExceptionUtil.getExceptionOfType(e, InvalidSessionException.class) != null
+                                    || (requiredScopeCapabilities != null && isScopeSessionFailure(e))) {
+                                if (requiredTransactionCapabilities != null || requiredSnapshotCapabilities != null
+                                        || requiredScopeCapabilities != null) {
                                     abort();
                                 } else {
                                     disconnect();
@@ -338,6 +409,16 @@ public class SocketServerConnection implements ServerConnection {
     private void disconnect() {
         this.logonResult = null;
         this.transactionCapabilities = Optional.empty();
+        this.snapshotCapabilities = Optional.empty();
+        this.scopeCapabilities = Optional.empty();
+    }
+
+    private boolean isScopeSessionFailure(Throwable cause) {
+        java.sql.SQLException sql = ExceptionUtil.getExceptionOfType(cause, java.sql.SQLException.class);
+        return ExceptionUtil.getExceptionOfType(cause, InvalidSessionException.class) != null
+                || ExceptionUtil.getExceptionOfType(cause, CommunicationException.class) != null
+                || (scopeCapabilities.isPresent() && sql != null && sql.getSQLState() != null
+                && sql.getSQLState().startsWith("08"));
     }
 
     private synchronized ResultsFuture<?> isOpen()
@@ -365,6 +446,16 @@ public class SocketServerConnection implements ServerConnection {
     @Override
     public Optional<TransactionCapabilities> getTransactionCapabilities() {
         return transactionCapabilities;
+    }
+
+    @Override
+    public Optional<ReadOnlySnapshotCapabilities> getReadOnlySnapshotCapabilities() {
+        return snapshotCapabilities;
+    }
+
+    @Override
+    public Optional<TransactionScopeCapabilities> getTransactionScopeCapabilities() {
+        return scopeCapabilities;
     }
 
     synchronized void closeServerInstance() {

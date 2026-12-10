@@ -42,6 +42,26 @@ import static org.junit.jupiter.api.Assertions.*;
 @SuppressWarnings("nls")
 public class TestKublingDataSource {
 
+    @Test
+    public void testTransactionScopeIsPassedToOrdinaryPooledAndXaConnections() throws Exception {
+        KublingDriver driver = Mockito.mock(KublingDriver.class);
+        ConnectionImpl physical = Mockito.mock(ConnectionImpl.class);
+        Mockito.when(driver.connect(Mockito.anyString(), Mockito.any(Properties.class))).thenReturn(physical);
+        KublingDataSource source = new KublingDataSource(driver);
+        source.setDatabaseName("test");
+        source.setServerName("localhost");
+        source.setPortNumber(31000);
+        source.setAdditionalProperties("transactionScope=portable-local");
+        source.getConnection().close();
+        source.getPooledConnection().close();
+        source.getXAConnection().close();
+        ArgumentCaptor<Properties> properties = ArgumentCaptor.forClass(Properties.class);
+        Mockito.verify(driver, Mockito.times(3)).connect(Mockito.anyString(), properties.capture());
+        for (Properties options : properties.getAllValues()) {
+            assertEquals("portable-local", options.getProperty(KublingURL.CONNECTION.TRANSACTION_SCOPE));
+        }
+    }
+
     protected static final boolean VALID = true;
     protected static final boolean INVALID = false;
 

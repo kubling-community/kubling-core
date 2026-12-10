@@ -223,11 +223,11 @@ class TestAuthorizationDeniedTransport {
     }
 
     @Test
-    void testSQLExceptionStateAloneStillDoesNotSurviveHolderFallback() throws Exception {
+    void testExplicitSQLExceptionStateSurvivesHolderFallback() throws Exception {
         KublingProcessingException oldPattern = container(new SQLException("denied", "42501"));
         assertEquals("42501", KublingSQLException.create(oldPattern).getSQLState());
-        assertEquals("50000", KublingSQLException.create(roundTrip(oldPattern, false)).getSQLState());
-        assertEquals("50000", KublingSQLException.create(roundTrip(oldPattern, true)).getSQLState());
+        assertEquals("42501", KublingSQLException.create(roundTrip(oldPattern, false)).getSQLState());
+        assertEquals("42501", KublingSQLException.create(roundTrip(oldPattern, true)).getSQLState());
     }
 
     @Test

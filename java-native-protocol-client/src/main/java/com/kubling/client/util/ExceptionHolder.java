@@ -41,6 +41,7 @@ public class ExceptionHolder implements Externalizable {
     // Preserve the UID used by existing clients before static policy initialization was added.
     @Serial
     private static final long serialVersionUID = 4806584403379350586L;
+    private static final byte SQL_DIAGNOSTICS_VERSION = 1;
 
     // These exceptions are reconstructed from diagnostic fields only. This does not
     // grant permission to deserialize their object graphs in the serialized block.
@@ -102,6 +103,7 @@ public class ExceptionHolder implements Externalizable {
                 } catch (EOFException | OptionalDataException e) {
                     // Nothing to do here
                 }
+                this.exception = readSqlDiagnostics(in, (SQLException) this.exception);
             } else if (!classNames.isEmpty() && SourceWarning.class.getName().equals(classNames.getFirst())) {
                 try {
                     String connectorBindingName = in.readUTF();
@@ -167,6 +169,12 @@ public class ExceptionHolder implements Externalizable {
                     next = next.getNextException();
                 }
             }
+            // Optional Externalizable tail: old readers skip it, and old writers need not supply it.
+            // Nested causes have no serialized block, so diagnostics must survive independently of that block.
+            SQLException sql = (SQLException) exception;
+            out.writeByte(SQL_DIAGNOSTICS_VERSION);
+            out.writeObject(sql.getSQLState());
+            out.writeInt(sql.getErrorCode());
         } else if (exception instanceof SourceWarning sw) {
             out.writeUTF(sw.getConnectorBindingName());
             out.writeUTF(sw.getModelName());
@@ -176,6 +184,36 @@ public class ExceptionHolder implements Externalizable {
 
     public Throwable getException() {
         return exception;
+    }
+
+    private SQLException readSqlDiagnostics(ObjectInput in, SQLException fallback)
+            throws IOException, ClassNotFoundException {
+        byte version;
+        try {
+            version = in.readByte();
+        } catch (EOFException e) {
+            return fallback;
+        } catch (OptionalDataException e) {
+            if (e.eof) {
+                return fallback;
+            }
+            throw e;
+        }
+        if (version != SQL_DIAGNOSTICS_VERSION) {
+            throw new StreamCorruptedException("Unsupported SQL diagnostic version: " + version);
+        }
+        Object state = in.readObject();
+        if (state != null && !(state instanceof String)) {
+            throw new StreamCorruptedException("Expected a SQLState String");
+        }
+        int vendorCode = in.readInt();
+        SQLException result = ExceptionUtil.copySQLException(fallback, fallback.getMessage(), (String) state,
+                vendorCode, fallback.getCause());
+        result.setStackTrace(fallback.getStackTrace());
+        if (fallback.getNextException() != null) {
+            result.setNextException(fallback.getNextException());
+        }
+        return result;
     }
 
     private Throwable buildException(

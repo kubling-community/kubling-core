@@ -22,6 +22,7 @@
 
 package com.kubling.jdbc;
 
+import com.kubling.client.TransactionScopeCapabilities;
 import com.kubling.core.KublingException;
 import com.kubling.core.util.ApplicationInfo;
 import com.kubling.core.util.PropertiesUtils;
@@ -91,6 +92,13 @@ public class KublingDriver implements Driver {
         }
         parseURL(url, info);
 
+        String requestedScope;
+        try {
+            requestedScope = TransactionScopeCapabilities.requestedId(info);
+        } catch (IllegalArgumentException e) {
+            throw new KublingSQLException(e.getMessage(), "HY024");
+        }
+
         ConnectionImpl myConnection;
 
         ConnectionProfile cp = socketProfile;
@@ -108,6 +116,12 @@ public class KublingDriver implements Driver {
         }
         try {
             myConnection = cp.connect(url, info);
+            try {
+                myConnection.validateTransactionScope(requestedScope);
+            } catch (KublingSQLException e) {
+                myConnection.serverConn.abort();
+                throw e;
+            }
         } catch (KublingSQLException e) {
             logger.log(Level.FINE, "Could not create connection", e);
             throw KublingSQLException.create(e, e.getMessage());

@@ -81,6 +81,8 @@ public final class ObjectInputStreamWithClassloader extends
         registerSafeClass(java.lang.Throwable.class);
         registerSafeClass(java.lang.Exception.class);
         registerSafeClass(java.lang.RuntimeException.class);
+        registerSafeClass(java.sql.SQLException.class);
+        registerSafeClass(java.sql.SQLWarning.class);
         registerSafeClass(java.lang.Enum.class);
         registerSafeClass(Proxy.class);
         registerSafeClass(java.util.Properties.class);
