@@ -23,6 +23,7 @@
 package com.kubling.net;
 
 import com.kubling.client.TransactionCapabilities;
+import com.kubling.client.TransactionScopeCapabilities;
 import com.kubling.client.ReadOnlySnapshotCapabilities;
 import com.kubling.client.security.LogonResult;
 
@@ -57,6 +58,11 @@ public interface ServerConnection {
      */
     default Optional<TransactionCapabilities> getTransactionCapabilities() {
         return TransactionCapabilities.parse(getLogonResult());
+    }
+
+    /** Accepted scope only; the global v1 descriptor remains available independently. */
+    default Optional<TransactionScopeCapabilities> getTransactionScopeCapabilities() {
+        return TransactionScopeCapabilities.parse(getLogonResult());
     }
 
     /** Optional snapshot descriptor; this does not establish a physical snapshot or imply a JDBC isolation level. */

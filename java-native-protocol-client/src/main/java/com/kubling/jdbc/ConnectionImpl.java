@@ -25,6 +25,7 @@ package com.kubling.jdbc;
 import com.kubling.client.DQP;
 import com.kubling.client.RequestMessage;
 import com.kubling.client.TransactionCapabilities;
+import com.kubling.client.TransactionScopeCapabilities;
 import com.kubling.client.ReadOnlySnapshotCapabilities;
 import com.kubling.client.plan.Annotation;
 import com.kubling.client.plan.PlanNode;
@@ -103,6 +104,10 @@ public class ConnectionImpl extends WrapperImpl implements KublingConnection {
     private int transactionIsolation = DEFAULT_ISOLATION;
     private final Object transactionLock = new Object();
     private Optional<TransactionCapabilities> transactionCapabilities;
+    private final String requestedScope;
+    private volatile Optional<TransactionScopeCapabilities> scopeCapabilities = Optional.empty();
+    private KublingSQLException scopeConfigurationFailure;
+    private String scopeSessionId;
     private TransactionOperation<?> pendingTransaction;
     private volatile KublingSQLException transactionFailure;
     private boolean authenticating;
@@ -134,6 +139,29 @@ public class ConnectionImpl extends WrapperImpl implements KublingConnection {
         this.transactionIsolation = transactionCapabilities.map(TransactionCapabilities::getDefaultIsolation)
                 .orElse(DEFAULT_ISOLATION);
         this.dqp = serverConn.getService(DQP.class);
+
+        String scope = null;
+        try {
+            scope = TransactionScopeCapabilities.requestedId(info);
+        } catch (IllegalArgumentException e) {
+            scopeConfigurationFailure = new KublingSQLException(e.getMessage(), "HY024");
+        }
+        this.requestedScope = scope;
+        if (scopeConfigurationFailure == null) {
+            try {
+                scopeCapabilities = serverConn.getTransactionScopeCapabilities();
+                TransactionScopeCapabilities.requireAcceptance(requestedScope, scopeCapabilities);
+                if (requestedScope != null) {
+                    scopeSessionId = currentScopeSession();
+                    transactionCapabilities = scopeCapabilities.map(TransactionScopeCapabilities::getCapabilities);
+                    transactionIsolation = transactionCapabilities.orElseThrow().getDefaultIsolation();
+                }
+            } catch (SQLException e) {
+                scopeConfigurationFailure = KublingSQLException.create(e);
+            } catch (IllegalArgumentException e) {
+                scopeConfigurationFailure = KublingSQLException.create(new CommunicationException(e));
+            }
+        }
 
         boolean required = false;
         try {
@@ -177,6 +205,28 @@ public class ConnectionImpl extends WrapperImpl implements KublingConnection {
     Optional<TransactionCapabilities> getTransactionCapabilities() {
         synchronized (transactionLock) {
             return transactionCapabilities;
+        }
+    }
+
+    @Override
+    public Optional<TransactionScopeCapabilities> getTransactionScopeCapabilities() throws SQLException {
+        checkConnection();
+        return scopeCapabilities;
+    }
+
+    // Keep the public constructor's checked signature unchanged; profiles are validated before Driver.connect returns.
+    void validateTransactionScope(String requested) throws KublingSQLException {
+        if (scopeConfigurationFailure != null) {
+            throw scopeConfigurationFailure;
+        }
+        if (!Objects.equals(requested, requestedScope)) {
+            if (requested != null && scopeCapabilities.isEmpty()) {
+                throw new KublingSQLException("The profile did not accept the required transaction scope.", "0A000");
+            }
+            throw scopeProtocolFailure();
+        }
+        if (requestedScope != null) {
+            checkConnection();
         }
     }
 
@@ -586,7 +636,8 @@ public class ConnectionImpl extends WrapperImpl implements KublingConnection {
      * @return booleanvalue indicating if the connection is closed
      */
     public boolean isClosed() {
-        return closed || transactionFailure != null || snapshotConfigurationFailure != null;
+        return closed || transactionFailure != null || snapshotConfigurationFailure != null
+                || scopeConfigurationFailure != null;
     }
 
     public boolean isReadOnly() throws SQLException {
@@ -726,6 +777,9 @@ public class ConnectionImpl extends WrapperImpl implements KublingConnection {
      * @throws KublingSQLException if the connection object is closed.
      */
     void checkConnection() throws KublingSQLException {
+        if (scopeConfigurationFailure != null) {
+            throw scopeConfigurationFailure;
+        }
         if (snapshotConfigurationFailure != null) {
             throw snapshotConfigurationFailure;
         }
@@ -736,6 +790,7 @@ public class ConnectionImpl extends WrapperImpl implements KublingConnection {
         if (closed) {
             throw new KublingSQLException(JDBCPlugin.Util.getString("MMConnection.Cant_use_closed_connection"));
         }
+        checkScopeSession();
     }
 
     protected void commitTransaction(XidImpl arg0, boolean arg1) throws SQLException {
@@ -913,6 +968,15 @@ public class ConnectionImpl extends WrapperImpl implements KublingConnection {
     }
 
     public boolean isSameProcess(ConnectionImpl conn) throws CommunicationException {
+        try {
+            checkScopeSession();
+            conn.checkScopeSession();
+        } catch (KublingSQLException e) {
+            throw new CommunicationException(e);
+        }
+        if (!scopeCapabilities.equals(conn.scopeCapabilities)) {
+            return false;
+        }
         return this.serverConn.isSameInstance(conn.serverConn);
     }
 
@@ -1100,10 +1164,16 @@ public class ConnectionImpl extends WrapperImpl implements KublingConnection {
         try {
             this.serverConn.authenticate();
             authenticated = true;
-            Optional<TransactionCapabilities> next = serverConn.getTransactionCapabilities();
+            Optional<TransactionScopeCapabilities> nextScope = serverConn.getTransactionScopeCapabilities();
+            Optional<TransactionCapabilities> next = requestedScope == null ? serverConn.getTransactionCapabilities()
+                    : nextScope.map(TransactionScopeCapabilities::getCapabilities);
             Optional<ReadOnlySnapshotCapabilities> nextSnapshot = serverConn.getReadOnlySnapshotCapabilities();
             synchronized (transactionLock) {
                 checkConnection();
+                if (!scopeCapabilities.equals(nextScope)) {
+                    throw scopeProtocolFailure();
+                }
+                TransactionScopeCapabilities.requireAcceptance(requestedScope, nextScope);
                 if ((transactionCapabilities.isPresent() && !transactionCapabilities.equals(next))
                         || (next.isPresent() && (next.get().supportsTransactions()
                         ? !next.get().supportsIsolationLevel(transactionIsolation)
@@ -1112,6 +1182,9 @@ public class ConnectionImpl extends WrapperImpl implements KublingConnection {
                             "MMConnection.Transaction_reauthentication"));
                 }
                 transactionCapabilities = next;
+                if (requestedScope != null) {
+                    scopeSessionId = currentScopeSession();
+                }
                 ReadOnlySnapshotCapabilities.requireAcceptance(readOnlySnapshotRequired, nextSnapshot);
                 if (readOnlySnapshotRequired && !snapshotCapabilities.equals(nextSnapshot)) {
                     throw snapshotProtocolFailure();
@@ -1660,6 +1733,39 @@ public class ConnectionImpl extends WrapperImpl implements KublingConnection {
 
     private KublingSQLException snapshotProtocolFailure() {
         return new KublingSQLException("The accepted snapshot session or revision changed.", "08S01");
+    }
+
+    private KublingSQLException scopeProtocolFailure() {
+        return new KublingSQLException("The accepted transaction scope, session or guarantees changed.", "08S01");
+    }
+
+    private String currentScopeSession() throws KublingSQLException {
+        var result = serverConn.getLogonResult();
+        if (result == null || result.getSessionToken() == null || result.getSessionID() == null
+                || result.getSessionID().isBlank()) {
+            throw scopeProtocolFailure();
+        }
+        return result.getSessionID();
+    }
+
+    private void checkScopeSession() throws KublingSQLException {
+        boolean valid;
+        synchronized (transactionLock) {
+            if (requestedScope == null || scopeConfigurationFailure != null || closed || authenticating
+                    || transactionFailure != null) {
+                return;
+            }
+            try {
+                valid = Objects.equals(scopeSessionId, currentScopeSession())
+                        && scopeCapabilities.equals(serverConn.getTransactionScopeCapabilities());
+            } catch (SQLException | IllegalArgumentException e) {
+                valid = false;
+            }
+        }
+        if (!valid) {
+            invalidateTransaction(scopeProtocolFailure());
+            throw transactionFailure;
+        }
     }
 
     private void checkSnapshotSession() throws KublingSQLException {

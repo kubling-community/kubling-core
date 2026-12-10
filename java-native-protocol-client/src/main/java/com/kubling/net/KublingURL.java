@@ -48,6 +48,7 @@ public class KublingURL {
     public interface CONNECTION {
         /** off (default) or required; requires explicit server acceptance of the local read-only snapshot contract. */
         String READ_ONLY_SNAPSHOT = com.kubling.client.ReadOnlySnapshotCapabilities.PROPERTY;
+        String TRANSACTION_SCOPE = com.kubling.client.TransactionScopeCapabilities.PROPERTY;
         String CLIENT_IP_ADDRESS = "clientIpAddress";
         String CLIENT_HOSTNAME = "clientHostName";
         String CLIENT_MAC = "clientMAC";

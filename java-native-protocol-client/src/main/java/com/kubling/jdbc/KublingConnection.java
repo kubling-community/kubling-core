@@ -23,6 +23,7 @@
 package com.kubling.jdbc;
 
 import com.kubling.client.ReadOnlySnapshotCapabilities;
+import com.kubling.client.TransactionScopeCapabilities;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -32,6 +33,11 @@ import java.util.Optional;
  * Optional methods supported by Kubling Connections.
  */
 public interface KublingConnection extends Connection {
+
+    /** Returns the accepted immutable scope and its effective guarantees, never an application claim. */
+    default Optional<TransactionScopeCapabilities> getTransactionScopeCapabilities() throws SQLException {
+        return Optional.empty();
+    }
 
     /** Returns the server descriptor and accepted mode; advertisement alone is not activation. */
     default Optional<ReadOnlySnapshotCapabilities> getReadOnlySnapshotCapabilities() throws SQLException {

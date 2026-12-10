@@ -741,6 +741,7 @@ public class DatabaseMetaDataImpl extends WrapperImpl implements DatabaseMetaDat
         return KublingDriver.getInstance().getMajorVersion() + "." + KublingDriver.getInstance().getMinorVersion();
     }
 
+    /** Effective guarantees for this connection, including its explicitly accepted scope when present. */
     public int getDefaultTransactionIsolation() {
         return driverConnection.getTransactionCapabilities()
                 .map(TransactionCapabilities::getDefaultIsolation)
@@ -2370,11 +2371,13 @@ public class DatabaseMetaDataImpl extends WrapperImpl implements DatabaseMetaDat
         return true;
     }
 
+    /** A certified level for this connection does not assert a global VDB or physical snapshot guarantee. */
     public boolean supportsTransactionIsolationLevel(int level) {
         return driverConnection.getTransactionCapabilities()
                 .map(capabilities -> capabilities.supportsIsolationLevel(level)).orElse(false);
     }
 
+    /** Reports the effective connection contract while retaining legacy behavior when it is absent. */
     public boolean supportsTransactions() {
         return driverConnection.getTransactionCapabilities()
                 .map(TransactionCapabilities::supportsTransactions).orElse(true);

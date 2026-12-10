@@ -148,13 +148,17 @@ public class TestKublingDriver {
     public void testGetPropertyInfo1() throws Exception {
         DriverPropertyInfo[] info = drv.getPropertyInfo("jdbc:kubling:vdb@mm://localhost:12345;applicationName=x", null);
 
-        assertEquals(28, info.length);
+        assertEquals(29, info.length);
         assertFalse(info[1].required);
         assertEquals("ApplicationName", info[1].name);
         assertEquals("x", info[1].value);
 
         for (DriverPropertyInfo dpi : info) {
             assertFalse(dpi.description.startsWith("<Missing message"), dpi.name);
+            if (KublingURL.CONNECTION.TRANSACTION_SCOPE.equals(dpi.name)) {
+                assertFalse(dpi.required);
+                assertNull(dpi.choices);
+            }
             if (KublingURL.CONNECTION.READ_ONLY_SNAPSHOT.equals(dpi.name)) {
                 assertEquals("off,required", String.join(",", dpi.choices));
                 assertFalse(dpi.required);
