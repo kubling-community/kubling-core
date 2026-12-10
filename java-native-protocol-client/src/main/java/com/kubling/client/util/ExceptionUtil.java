@@ -28,9 +28,14 @@ import com.kubling.core.ExecutionDiagnosticException;
 import com.kubling.core.KublingComponentException;
 import com.kubling.core.KublingException;
 import com.kubling.core.KublingRuntimeException;
+import com.kubling.jdbc.KublingSQLException;
+import com.kubling.jdbc.KublingSQLWarning;
+import com.kubling.jdbc.PartialResultsWarning;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.sql.SQLException;
+import java.sql.SQLWarning;
 
 
 public class ExceptionUtil {
@@ -111,6 +116,14 @@ public class ExceptionUtil {
         if (t.getCause() != null && t.getCause() != t) {
             child = sanitize(t.getCause(), preserveStack);
         }
+        if (t instanceof SQLException sql) {
+            SQLException result = copySQLException(sql, code, sql.getSQLState(), sql.getErrorCode(), child);
+            if (sql.getNextException() != null) {
+                result.setNextException((SQLException) sanitize(sql.getNextException(), preserveStack));
+            }
+            result.setStackTrace(preserveStack ? t.getStackTrace() : SourceWarning.EMPTY_STACK_TRACE);
+            return result;
+        }
         Class<?> clazz = t.getClass();
         Throwable result = null;
         while (clazz != null) {
@@ -142,6 +155,29 @@ public class ExceptionUtil {
             result.setStackTrace(t.getStackTrace());
         } else {
             result.setStackTrace(SourceWarning.EMPTY_STACK_TRACE);
+        }
+        return result;
+    }
+
+    // Copy diagnostic fields into concrete client-owned types. Never instantiate an arbitrary SQL subtype.
+    static SQLException copySQLException(SQLException original, String message, String state, int vendorCode,
+                                         Throwable cause) {
+        if (original instanceof KublingSQLException) {
+            return new KublingSQLException(cause, message, state, vendorCode);
+        }
+        if (original instanceof KublingSQLWarning) {
+            return new KublingSQLWarning(message, state, vendorCode, cause);
+        }
+        SQLException result;
+        if (original instanceof PartialResultsWarning) {
+            result = new PartialResultsWarning(message, state, vendorCode);
+        } else if (original instanceof SQLWarning) {
+            result = new SQLWarning(message, state, vendorCode);
+        } else {
+            result = new SQLException(message, state, vendorCode);
+        }
+        if (cause != null) {
+            result.initCause(cause);
         }
         return result;
     }
