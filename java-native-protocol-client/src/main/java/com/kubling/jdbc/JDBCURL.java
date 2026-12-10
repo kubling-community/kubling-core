@@ -86,6 +86,7 @@ public class JDBCURL {
                 KublingURL.CONNECTION.PASSTHROUGH_AUTHENTICATION,
                 KublingURL.CONNECTION.ENCRYPT_REQUESTS,
                 KublingURL.CONNECTION.LOGIN_TIMEOUT,
+                KublingURL.CONNECTION.READ_ONLY_SNAPSHOT,
                 DatabaseMetaDataImpl.REPORT_AS_VIEWS,
                 DatabaseMetaDataImpl.NULL_SORT,
                 ResultSetImpl.DISABLE_FETCH_SIZE));

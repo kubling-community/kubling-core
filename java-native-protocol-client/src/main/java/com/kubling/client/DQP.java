@@ -110,6 +110,11 @@ public interface DQP {
 
     // local transaction
 
+    /**
+     * Begins a local transaction. When read-only snapshot mode was explicitly accepted at logon,
+     * the result must be the String map specified by {@link ReadOnlySnapshotCapabilities#beginResponse(String)}.
+     * Establish and enforce the physical snapshot before replying. Ordinary sessions retain their existing result.
+     */
     ResultsFuture<?> begin() throws XATransactionException;
 
     ResultsFuture<?> commit() throws XATransactionException;

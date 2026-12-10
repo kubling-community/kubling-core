@@ -23,6 +23,7 @@
 package com.kubling.net;
 
 import com.kubling.client.TransactionCapabilities;
+import com.kubling.client.ReadOnlySnapshotCapabilities;
 import com.kubling.client.security.LogonResult;
 
 import java.util.Optional;
@@ -56,6 +57,11 @@ public interface ServerConnection {
      */
     default Optional<TransactionCapabilities> getTransactionCapabilities() {
         return TransactionCapabilities.parse(getLogonResult());
+    }
+
+    /** Optional snapshot descriptor; this does not establish a physical snapshot or imply a JDBC isolation level. */
+    default Optional<ReadOnlySnapshotCapabilities> getReadOnlySnapshotCapabilities() {
+        return ReadOnlySnapshotCapabilities.parse(getLogonResult());
     }
 
     boolean isSameInstance(ServerConnection conn) throws CommunicationException;

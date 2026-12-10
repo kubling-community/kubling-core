@@ -296,6 +296,12 @@ public class StatementImpl extends WrapperImpl implements KublingStatement {
                 requestClosed = true;
             }
         }
+        if (this.driverConnection.cancelReadOnlySnapshot()) {
+            synchronized (this) {
+                requestClosed = true;
+            }
+            return;
+        }
         cancelRequest(request, dispatched);
     }
 
@@ -745,6 +751,11 @@ public class StatementImpl extends WrapperImpl implements KublingStatement {
                 result.get(); //throw an exception if needed
                 return result;
             } catch (ExecutionException e) {
+                if (driverConnection.isReadOnlySnapshotRequired() && commandStatus == State.TIMED_OUT) {
+                    KublingSQLException timeout = queryTimeoutException();
+                    timeout.initCause(e.getCause());
+                    throw timeout;
+                }
                 if (e.getCause() instanceof SQLException) {
                     throw (SQLException) e.getCause();
                 }
@@ -755,7 +766,7 @@ public class StatementImpl extends WrapperImpl implements KublingStatement {
             } catch (InterruptedException | TimeoutException e) {
                 timeoutOccurred();
             }
-            throw new KublingSQLException(JDBCPlugin.Util.getString("MMStatement.Timeout_before_complete"));
+            throw queryTimeoutException();
         }
         return result;
     }
@@ -909,8 +920,7 @@ public class StatementImpl extends WrapperImpl implements KublingStatement {
                 cancellation.cancel();
             }
             if (commandStatus == State.TIMED_OUT) {
-                KublingSQLException timeout = new KublingSQLException(
-                        JDBCPlugin.Util.getString("MMStatement.Timeout_before_complete"));
+                KublingSQLException timeout = queryTimeoutException();
                 timeout.initCause(e);
                 throw timeout;
             }
@@ -934,7 +944,28 @@ public class StatementImpl extends WrapperImpl implements KublingStatement {
             }
             requestClosed = false;
         }
-        ResultsFuture<ResultsMessage> response = this.getDQP().executeRequest(request.getExecutionId(), request);
+        ResultsFuture<ResultsMessage> response;
+        try {
+            response = this.getDQP().executeRequest(request.getExecutionId(), request);
+        } catch (KublingProcessingException | KublingComponentException e) {
+            driverConnection.readOnlySnapshotRequestFailed(e);
+            throw e;
+        }
+        if (driverConnection.isReadOnlySnapshotRequired()) {
+            response.addCompletionListener(future -> {
+                try {
+                    ResultsMessage message = future.get();
+                    if (message != null && message.getException() != null) {
+                        driverConnection.readOnlySnapshotRequestFailed(message.getException());
+                    }
+                } catch (ExecutionException e) {
+                    driverConnection.readOnlySnapshotRequestFailed(e.getCause());
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    driverConnection.readOnlySnapshotRequestFailed(new com.kubling.net.CommunicationException(e));
+                }
+            });
+        }
         synchronized (this) {
             if (currentRequestID == request.getExecutionId() && commandStatus == State.RUNNING) {
                 requestDispatched = true;
@@ -1316,6 +1347,7 @@ public class StatementImpl extends WrapperImpl implements KublingStatement {
         long request;
         boolean dispatched;
         SQLException failure = null;
+        boolean snapshotCancelled;
         synchronized (this) {
             if (this.commandStatus != State.RUNNING) {
                 return;
@@ -1327,6 +1359,7 @@ public class StatementImpl extends WrapperImpl implements KublingStatement {
             moreResultsExpected = false;
             request = currentRequestID;
             dispatched = requestDispatched;
+            snapshotCancelled = this.driverConnection.cancelReadOnlySnapshot();
             try {
                 closeExecutionResults();
             } catch (SQLException e) {
@@ -1338,7 +1371,7 @@ public class StatementImpl extends WrapperImpl implements KublingStatement {
         }
         boolean transactionCancelled = this.driverConnection.cancelPendingTransaction(this);
         try {
-            if (!transactionCancelled && request >= 0) {
+            if (!transactionCancelled && !snapshotCancelled && request >= 0) {
                 cancelRequest(request, dispatched);
             }
         } catch (SQLException se) {
@@ -1351,6 +1384,11 @@ public class StatementImpl extends WrapperImpl implements KublingStatement {
         if (failure != null) {
             logger.log(Level.FINE, JDBCPlugin.Util.getString("MMStatement.Error_timing_out."), failure);
         }
+    }
+
+    private KublingSQLException queryTimeoutException() {
+        return new KublingSQLException(JDBCPlugin.Util.getString("MMStatement.Timeout_before_complete"),
+                driverConnection.isReadOnlySnapshotRequired() ? "HYT00" : SQLStates.DEFAULT);
     }
 
     public void setPayload(Serializable payload) {

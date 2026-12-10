@@ -22,13 +22,26 @@
 
 package com.kubling.jdbc;
 
+import com.kubling.client.ReadOnlySnapshotCapabilities;
+
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.Optional;
 
 /**
  * Optional methods supported by Kubling Connections.
  */
 public interface KublingConnection extends Connection {
+
+    /** Returns the server descriptor and accepted mode; advertisement alone is not activation. */
+    default Optional<ReadOnlySnapshotCapabilities> getReadOnlySnapshotCapabilities() throws SQLException {
+        return Optional.empty();
+    }
+
+    /** Returns the server's opaque identifier only after the current local snapshot begin was acknowledged. */
+    default Optional<String> getReadOnlySnapshotId() throws SQLException {
+        return Optional.empty();
+    }
 
     /**
      * Re-authenticate with the given username and password.  If the re-authentication
